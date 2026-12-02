@@ -223,7 +223,7 @@ The full stack deploys with a single command. Choose the option that matches you
 | `STORAGE_CLASS` | Always | PVC storage class for DSPA and object storage (e.g. `gp3-csi`) |
 | `LLM_URL` | Remote LLM | Base URL of an OpenAI-compatible vLLM endpoint (e.g. `https://my-vllm.apps.cluster/v1`) |
 | `LLM_API_TOKEN` | Remote LLM with auth | Bearer token for the remote endpoint — omit if the endpoint has no auth |
-| `LLM_MODEL_NAME` | Local LLM | HuggingFace model identifier to serve in-cluster (e.g. `meta-llama/Llama-3.1-8B-Instruct`) |
+| `LLM_MODEL_NAME` | Always | HuggingFace model identifier to serve in-cluster (e.g. `meta-llama/Llama-3.1-8B-Instruct`) |
 | `HF_TOKEN` | Local LLM | HuggingFace access token — required to pull gated models |
 
 ### Option A — Remote LLM
@@ -236,6 +236,7 @@ make deploy-all \
   STORAGE_CLASS=gp3-csi \
   LLM_URL=http://llama-3-1-8b-instruct-vllm-showcase.apps.xxx/v1 \
   LLM_API_TOKEN=<token>
+  LLM_MODEL_NAME='meta-llama/Llama-3.1-8B-Instruct'
 ```
 
 > `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication.
