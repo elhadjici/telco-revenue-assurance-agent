@@ -180,7 +180,7 @@ class AgentRunner:
 
             # Llama 3.1 8B only supports single tool calls — take the first one only
             for call in tool_calls[:1]:
-                fixed_args = self._fix_customer_ids(session_id, call["name"], call["arguments"])
+                fixed_args = self._fix_customer_ids(session_id, call["name"], call["arguments"], user_message)
                 result = await self._execute_tool(call["name"], fixed_args)
                 # Cache real IDs returned by list_customers
                 if call["name"] == "list_customers" and isinstance(result, dict) and "customer_ids" in result:
@@ -258,12 +258,14 @@ class AgentRunner:
                 raise
             raise
 
-    def _fix_customer_ids(self, session_id: str, tool_name: str, arguments: dict) -> dict:
+    def _fix_customer_ids(self, session_id: str, tool_name: str, arguments: dict, user_message: str = "") -> dict:
         """Guard prediction tools against hallucinated customer IDs.
 
-        fetch_* tools accept explicit IDs from the user, so they are excluded —
-        replacing their customer_ids with the session cache would override a
-        specific lookup the analyst just asked for.
+        fetch_* tools are excluded (they accept explicit IDs from the user).
+        For prediction tools: if the user named any customer ID explicitly in
+        their message, honour the LLM-provided IDs. Otherwise substitute the
+        cached list from the last list_customers call, which guards against the
+        LLM referencing IDs it invented rather than ones it actually saw.
         """
         _PREDICT_TOOLS = {"predict_churn", "predict_fraud", "predict_qoe"}
         if tool_name not in _PREDICT_TOOLS:
@@ -274,7 +276,11 @@ class AgentRunner:
         if not real_ids:
             log.warning("No real IDs cached for session %s — using LLM-provided IDs", session_id)
             return arguments
-        log.info("Substituting LLM customer_ids with %d real IDs for %s", len(real_ids), tool_name)
+        llm_ids = arguments.get("customer_ids", [])
+        if llm_ids and any(cid in user_message for cid in llm_ids):
+            log.info("Analyst named customer IDs explicitly — honouring LLM args for %s", tool_name)
+            return arguments
+        log.info("Substituting LLM customer_ids with %d cached real IDs for %s", len(real_ids), tool_name)
         return {**arguments, "customer_ids": real_ids[:10]}
 
     async def _execute_tool(self, name: str, arguments: dict) -> Any:

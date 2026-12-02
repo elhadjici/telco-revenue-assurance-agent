@@ -240,7 +240,7 @@ def upload_model_to_s3(
             {"name": "predict", "datatype": "FP32", "shape": [-1, n_features]},
         ],
         "outputs": [
-            {"name": "predict", "datatype": "INT64", "shape": [-1]},
+            {"name": "predict", "datatype": "FP64", "shape": [-1]},
         ],
     }
     settings_key = s3_key.rsplit("/", 1)[0] + "/model-settings.json"

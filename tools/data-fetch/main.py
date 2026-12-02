@@ -14,11 +14,12 @@ Called by:
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from .db import SessionLocal, engine
+from .filters import FilterError, build_where
 from .models import CustomerFetchRequest, FetchResponse, TransactionFetchRequest
 from .queries import fetch_customers, fetch_transactions
 
@@ -52,44 +53,45 @@ async def health():
     return {"status": "ok"}
 
 
+_MAX_PAGE = 100
+
+
 @app.get("/customers/sample")
 async def sample_customers(
-    limit: int = 20,
+    limit: int = 50,
+    offset: int = 0,
     has_churned: bool | None = None,
     region_id: int | None = None,
     has_fraud: bool | None = None,
+    filters: list[str] | None = Query(default=None),
 ):
-    """Return a sample of real customer IDs from the database."""
+    """Return one page of matching customer IDs, ordered by ID, plus the total match count."""
+    limit = max(1, min(limit, _MAX_PAGE))
+    offset = max(0, offset)
+    try:
+        join, where, params = build_where(
+            {"has_churned": has_churned, "region_id": region_id, "has_fraud": has_fraud}, filters
+        )
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     try:
         async with SessionLocal() as session:
-            filters = []
-            params: dict = {"limit": min(limit, 20)}
-            if has_churned is not None:
-                filters.append("c.has_churned = :churned")
-                params["churned"] = has_churned
-            if region_id is not None:
-                filters.append("c.region_id = :region_id")
-                params["region_id"] = region_id
-            if has_fraud is not None:
-                # Join on the latest scored transaction per customer
-                join = (
-                    "JOIN ("
-                    "  SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud"
-                    "  FROM transactions WHERE predicted_fraud IS NOT NULL"
-                    "  ORDER BY customer_id, transaction_id DESC"
-                    ") t ON t.customer_id = c.customer_id"
-                )
-                filters.append("t.predicted_fraud = :has_fraud")
-                params["has_fraud"] = has_fraud
-            else:
-                join = ""
-            where = f"WHERE {' AND '.join(filters)}" if filters else ""
+            total = (await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {join} {where}"), params
+            )).scalar() or 0
             result = await session.execute(
-                text(f"SELECT c.customer_id FROM customers c {join} {where} ORDER BY RANDOM() LIMIT :limit"),
-                params,
+                text(f"SELECT c.customer_id FROM customers c {join} {where} "
+                     "ORDER BY c.customer_id LIMIT :limit OFFSET :offset"),
+                {**params, "limit": limit, "offset": offset},
             )
             ids = [row[0] for row in result]
-        return {"customer_ids": ids, "count": len(ids)}
+        return {
+            "customer_ids": ids,
+            "count": len(ids),
+            "total": int(total),
+            "offset": offset,
+            "has_more": offset + len(ids) < total,
+        }
     except SQLAlchemyError:
         log.exception("Database error in /customers/sample")
         raise HTTPException(status_code=500, detail="Database error")
@@ -100,48 +102,36 @@ async def count_customers(
     region_id: int | None = None,
     has_fraud: bool | None = None,
     predicted_churn: bool | None = None,
+    has_churned: bool | None = None,
+    filters: list[str] | None = Query(default=None),
 ):
-    """Return a precise count of customers matching the given filters.
-
-    Use this for cross-metric statistics (e.g. fraud-flagged customers who are
-    also predicted to churn) without being limited by the sample cap.
-    """
+    """Return a precise count of customers matching all given filters."""
+    named = {
+        "region_id": region_id,
+        "has_fraud": has_fraud,
+        "predicted_churn": predicted_churn,
+        "has_churned": has_churned,
+    }
+    try:
+        join, where, params = build_where(named, filters)
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     try:
         async with SessionLocal() as session:
-            filters = []
-            params: dict = {}
-            if region_id is not None:
-                filters.append("c.region_id = :region_id")
-                params["region_id"] = region_id
-            if predicted_churn is not None:
-                filters.append("c.predicted_churn = :predicted_churn")
-                params["predicted_churn"] = predicted_churn
-            if has_fraud is not None:
-                join = (
-                    "JOIN ("
-                    "  SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud"
-                    "  FROM transactions WHERE predicted_fraud IS NOT NULL"
-                    "  ORDER BY customer_id, transaction_id DESC"
-                    ") t ON t.customer_id = c.customer_id"
-                )
-                filters.append("t.predicted_fraud = :has_fraud")
-                params["has_fraud"] = has_fraud
-            else:
-                join = ""
-            where = f"WHERE {' AND '.join(filters)}" if filters else ""
-            result = await session.execute(
-                text(f"SELECT COUNT(*) FROM customers c {join} {where}"),
-                params,
-            )
-            count = result.scalar()
+            count = (await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {join} {where}"), params
+            )).scalar()
         return {"count": int(count or 0), "filters": {
-            "region_id": region_id,
-            "has_fraud": has_fraud,
-            "predicted_churn": predicted_churn,
+            **{k: v for k, v in named.items() if v is not None},
+            **({"filters": filters} if filters else {}),
         }}
     except SQLAlchemyError:
         log.exception("Database error in /customers/count")
         raise HTTPException(status_code=500, detail="Database error")
+
+
+def _named_exprs(named: dict) -> list[str]:
+    return [f"{k}={v}" for k, v in named.items() if v is not None]
 
 
 @app.get("/customers/cross-count")
@@ -151,45 +141,37 @@ async def cross_count_customers(
     cross_has_fraud: bool | None = None,
     cross_predicted_churn: bool | None = None,
     region_id: int | None = None,
+    base_filters: list[str] | None = Query(default=None),
+    cross_filters: list[str] | None = Query(default=None),
 ):
     """Return base count + overlap count + overlap % in one call.
 
-    Example: base_has_fraud=true, cross_predicted_churn=true
-      → {"base_count": 11, "overlap_count": 0, "overlap_pct": 0.0,
-         "label": "fraud-flagged customers who are also predicted to churn"}
+    Base = base_* flags + base_filters (+ region_id).
+    Overlap = base AND cross_* flags AND cross_filters.
+    Example: base_filters=payment_status=Unpaid, cross_predicted_churn=true
     """
-    async def _count(filters: dict) -> int:
-        f, p = [], {}
-        if region_id is not None:
-            f.append("c.region_id = :region_id"); p["region_id"] = region_id
-        if filters.get("predicted_churn") is not None:
-            f.append("c.predicted_churn = :pc"); p["pc"] = filters["predicted_churn"]
-        if filters.get("has_fraud") is not None:
-            join = (
-                "JOIN (SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud "
-                "FROM transactions WHERE predicted_fraud IS NOT NULL "
-                "ORDER BY customer_id, transaction_id DESC) t ON t.customer_id = c.customer_id"
-            )
-            f.append("t.predicted_fraud = :hf"); p["hf"] = filters["has_fraud"]
-        else:
-            join = ""
-        where = f"WHERE {' AND '.join(f)}" if f else ""
-        async with SessionLocal() as session:
-            r = await session.execute(
-                text(f"SELECT COUNT(*) FROM customers c {join} {where}"), p
-            )
-            return int(r.scalar() or 0)
+    region = _named_exprs({"region_id": region_id})
+    base_exprs = region + _named_exprs(
+        {"has_fraud": base_has_fraud, "predicted_churn": base_predicted_churn}
+    ) + list(base_filters or [])
+    cross_exprs = _named_exprs(
+        {"has_fraud": cross_has_fraud, "predicted_churn": cross_predicted_churn}
+    ) + list(cross_filters or [])
 
     try:
-        base_filters = {k: v for k, v in {"has_fraud": base_has_fraud, "predicted_churn": base_predicted_churn}.items() if v is not None}
-        overlap_filters = {**base_filters}
-        if cross_has_fraud is not None:
-            overlap_filters["has_fraud"] = cross_has_fraud
-        if cross_predicted_churn is not None:
-            overlap_filters["predicted_churn"] = cross_predicted_churn
+        base_join, base_where, base_params = build_where({}, base_exprs)
+        ov_join, ov_where, ov_params = build_where({}, base_exprs + cross_exprs)
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
-        base = await _count(base_filters)
-        overlap = await _count(overlap_filters)
+    try:
+        async with SessionLocal() as session:
+            base = int((await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {base_join} {base_where}"), base_params
+            )).scalar() or 0)
+            overlap = int((await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {ov_join} {ov_where}"), ov_params
+            )).scalar() or 0)
         pct = round(overlap / base * 100, 1) if base > 0 else 0.0
 
         parts = []
@@ -197,16 +179,25 @@ async def cross_count_customers(
             parts.append("fraud-flagged" if base_has_fraud else "clean")
         if base_predicted_churn is not None:
             parts.append("predicted-churn" if base_predicted_churn else "predicted-stable")
-        base_label = " + ".join(parts) + " customers"
+        if base_filters:
+            parts.append(f"({', '.join(base_filters)})")
+        base_label = " + ".join(parts) + " customers" if parts else "customers"
         cross_parts = []
         if cross_has_fraud is not None:
             cross_parts.append("fraud-flagged" if cross_has_fraud else "clean")
         if cross_predicted_churn is not None:
             cross_parts.append("predicted to churn" if cross_predicted_churn else "predicted to stay")
-        cross_label = " and ".join(cross_parts)
+        if cross_filters:
+            cross_parts.append(f"matching {', '.join(cross_filters)}")
+        cross_label = " and ".join(cross_parts) or "in the overlap"
+
+        # The fraud-vs-churn business conclusions only make sense for that pairing.
+        fraud_churn_only = not base_filters and not cross_filters
 
         if base == 0:
             interpretation = "No customers matched the base filter — cannot determine overlap."
+        elif not fraud_churn_only:
+            interpretation = f"{overlap} of {base} {base_label} are also {cross_label} ({pct}%)."
         elif pct >= 50:
             interpretation = (
                 f"{overlap} of {base} {base_label} are also {cross_label} ({pct}%). "
@@ -257,7 +248,7 @@ async def customers_grouped():
                     ROUND(AVG(CASE WHEN c.predicted_churn THEN 1.0 ELSE 0.0 END)::numeric, 4)      AS churn_rate,
                     ROUND(AVG(c.predicted_qoe_score)::numeric, 1)                                  AS avg_qoe_score,
                     ROUND(AVG(c.avg_bill_amount)::numeric, 2)                                      AS avg_bill_amount,
-                    ROUND(SUM(CASE WHEN COALESCE(c.predicted_churn, false)
+                    ROUND(SUM(CASE WHEN NOT c.has_churned AND COALESCE(c.predicted_churn, false)
                               THEN c.avg_bill_amount ELSE 0 END)::numeric, 2)                      AS revenue_at_risk,
                     MODE() WITHIN GROUP (ORDER BY c.season)                                         AS season,
                     COALESCE(COUNT(t.customer_id), 0)                                               AS transaction_count,

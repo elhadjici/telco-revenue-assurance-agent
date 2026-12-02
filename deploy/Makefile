@@ -41,6 +41,7 @@ S3_SECRET_KEY     ?= s4secret
 
 # ── Container image registry ───────────────────────────────────────────────────
 IMAGE_REGISTRY     ?= quay.io/rh-ai-quickstart
+VERSION            ?= 0.1.0
 CURRENT_GIT_BRANCH  = $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
 IMAGE_TAG          ?= $(if $(filter main,$(CURRENT_GIT_BRANCH)),$(VERSION),$(VERSION)-dev)
 override IMAGE_PREFIX := telco-revenue-assurance-agent
@@ -60,8 +61,12 @@ SCORING_IMAGE ?= $(if $(IMAGE_REGISTRY),$(IMAGE_REGISTRY)/$(IMAGE_PREFIX)-scorin
 #   Override: make deploy-backend LLM_MODEL_NAME=mistralai/Mistral-7B-Instruct-v0.3
 LLM_NAMESPACE  ?= $(NAMESPACE)
 HF_TOKEN       ?=
-LLM_URL        ?=
-LLM_API_TOKEN  ?=
+LLM_URL              ?=
+LLM_API_TOKEN        ?=
+# LLM_API_TOKEN_SECRET: name of an existing K8s Secret with key LLM_API_TOKEN.
+# Preferred over LLM_API_TOKEN in CI — the token is injected as an env var via
+# extraSecretRefs and never appears on the Helm command line or in job logs.
+LLM_API_TOKEN_SECRET ?=
 LLM_MODEL_NAME ?= meta-llama/Llama-3.1-8B-Instruct
 # LLM_MODEL_KEY: Helm values key derived from LLM_MODEL_NAME (strip namespace prefix,
 # lowercase, dots/underscores → dashes).  Matches the named entry in ogx-ai values.yaml
@@ -101,7 +106,7 @@ OGX_MODEL_ID   ?= $(LLM_MODEL_KEY)/$(LLM_MODEL_NAME)
 # Apply ImageStream + BuildConfig manifests then start binary builds.
 # Run from the repo root.
 
-build-all: build-backend build-data-fetch build-frontend build-pipeline-base build-predictor build-scoring
+build-all: build-backend build-data-fetch build-data-generator build-frontend build-pipeline-base build-predictor build-scoring
 
 build-backend:
 	oc apply -f build/backend/build.yaml -n $(NAMESPACE)
@@ -246,11 +251,15 @@ deploy-predictor:
 	  --set qoe.artifacts.endpoint=$(S3_SCHEME)://$(S3_HOST):$(S3_PORT) \
 	  $(if $(call img,predictor),--set image.repository=$(call img,predictor) --set image.tag=$(IMAGE_TAG))
 
+# Models outside helm/llm-service/values.yaml get no per-model args or resources:
+# pass tool-calling args (--enable-auto-tool-choice, --tool-call-parser) and
+# memory/--max-model-len overrides yourself, or the agent's tool calls will fail.
 deploy-llm-service:
 	oc new-project $(LLM_NAMESPACE) 2>/dev/null || true
 	helm upgrade --install llm-service helm/llm-service \
 	  --set device=gpu \
 	  --set models.$(LLM_MODEL_KEY).enabled=true \
+	  --set-string "models.$(LLM_MODEL_KEY).id=$(LLM_MODEL_NAME)" \
 	  --set secret.hf_token=$(HF_TOKEN) \
 	  $(if $(LLM_API_TOKEN),--set "models.$(LLM_MODEL_KEY).args[0]=--api-key" --set "models.$(LLM_MODEL_KEY).args[1]=$(LLM_API_TOKEN)") \
 	  -n $(LLM_NAMESPACE)
@@ -262,8 +271,11 @@ deploy-ogx-ai:
 	helm upgrade --install ogx-ai helm/ogx-ai \
 	  -n $(NAMESPACE) \
 	  --set models.$(LLM_MODEL_KEY).enabled=true \
+	  --set-string "models.$(LLM_MODEL_KEY).id=$(LLM_MODEL_NAME)" \
 	  --set models.$(LLM_MODEL_KEY).url=$(_ogx_llm_url) \
-	  $(if $(LLM_API_TOKEN),--set models.$(LLM_MODEL_KEY).apiToken=$(LLM_API_TOKEN))
+	  --set route.enabled=false \
+	  $(if $(LLM_API_TOKEN_SECRET),--set extraSecretRefs[0].name=$(LLM_API_TOKEN_SECRET) --set models.$(LLM_MODEL_KEY).apiToken='$${env.LLM_API_TOKEN}') \
+	  $(if $(LLM_API_TOKEN_SECRET),,$(if $(LLM_API_TOKEN),--set models.$(LLM_MODEL_KEY).apiToken=$(LLM_API_TOKEN)))
 
 deploy-pipelines:
 	S3_HOST_FQDN=aws-compatible-storage.$(S4_NAMESPACE).svc.cluster.local \
@@ -278,6 +290,7 @@ deploy-backend:
 	  --set database.existingSecret=$(DB_SECRET) \
 	  --set database.existingSecretKey=DATABASE_URL \
 	  --set ogx.modelId="$(OGX_MODEL_ID)" \
+	  --set route.enabled=false \
 	  $(if $(call img,backend),--set image.repository=$(call img,backend) --set image.tag=$(IMAGE_TAG))
 
 deploy-scoring:
@@ -352,7 +365,7 @@ verify-frontend:
 	oc rollout status deployment/frontend -n $(NAMESPACE) --timeout=180s
 
 # ── Phase 1a: deploy-storage ───────────────────────────────────────────────────
-# Deploys and verifies storage layer: namespace, secrets, S4, pgvector.
+# Deploys and verifies storage layer: namespace, secrets, S4, pgvector, data-gen.
 # Runs before upload-datasets so S4 is available for dataset upload.
 verify-data-gen:
 	oc wait job/data-gen-data-generator -n $(NAMESPACE) \
@@ -462,5 +475,5 @@ undeploy-app: undeploy-frontend undeploy-scoring undeploy-backend undeploy-ogx-a
               undeploy-predictor undeploy-data-fetch undeploy-serving
 	@:
 
-undeploy-all: undeploy-app undeploy-infra
+undeploy-all: undeploy-app undeploy-data-gen undeploy-infra
 	@:

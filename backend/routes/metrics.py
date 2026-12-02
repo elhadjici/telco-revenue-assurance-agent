@@ -19,8 +19,9 @@ _CUSTOMER_SQL = text("""
         COUNT(*)                                                                        AS total,
         AVG(CASE WHEN predicted_churn THEN 1.0 ELSE 0.0 END)                           AS churn_rate,
         AVG(avg_bill_amount)                                                            AS avg_bill_amount,
-        SUM(CASE WHEN NOT COALESCE(predicted_churn, false) THEN 1 ELSE 0 END)          AS active_count,
-        SUM(CASE WHEN COALESCE(predicted_churn, false) THEN avg_bill_amount ELSE 0.0 END) AS revenue_at_risk
+        SUM(CASE WHEN NOT has_churned THEN 1 ELSE 0 END)                               AS active_count,
+        SUM(CASE WHEN NOT has_churned AND COALESCE(predicted_churn, false)
+                 THEN avg_bill_amount ELSE 0.0 END)                                    AS revenue_at_risk
     FROM customers
     WHERE predicted_churn IS NOT NULL
 """)

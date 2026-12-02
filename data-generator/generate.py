@@ -232,13 +232,13 @@ def load_customers(
     return customers
 
 
-# ── Step 2 – Build QoE-tier regions from Starlink dataset ─────────────────────
+# ── Step 2 – Build geographic regions from Starlink dataset ───────────────────
 def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generator) -> pd.DataFrame:
     """
-    Split the Starlink dataset into N equal QoE-score buckets (tiers) instead of
-    geographic clusters. This creates regions with clearly distinct satellite
-    conditions so KServe returns a wide spread of predicted QoE scores, making
-    the churn-QoE correlation visible in the demo (poor-QoE region → high churn).
+    Cluster Starlink rows into N geographic regions (KMeans on lat/lon), then
+    aggregate mean satellite conditions per region.  The QoE score of each region
+    reflects the actual signal quality in that area; assign_regions() uses those
+    scores to apply the churn-coupling without mixing far-apart coordinates.
     """
     if local_path:
         log.info("[2/4] Loading Starlink data from local file: %s", local_path)
@@ -253,9 +253,13 @@ def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generat
     pl_min, pl_max = df["packet_loss"].min(), df["packet_loss"].max()
     df["_latency_ms"] = 35 + (df["packet_loss"] - pl_min) / (pl_max - pl_min) * 45
 
-    # Assign each row to a QoE tier (0 = worst, n_regions-1 = best)
-    # pd.qcut creates equal-sized buckets based on qoe_score quantiles.
-    df["cluster"] = pd.qcut(df["qoe_score"], q=n_regions, labels=False)
+    # Cluster by geographic coordinates so each region covers a coherent area.
+    # QoE scores are then the mean of whatever satellite conditions exist in that area.
+    coords = StandardScaler().fit_transform(df[["latitude", "longitude"]])
+    df["cluster"] = MiniBatchKMeans(
+        n_clusters=n_regions,
+        random_state=int(rng.integers(2**31)),
+    ).fit_predict(coords)
 
     def _mode(s):
         m = s.mode()
@@ -288,14 +292,14 @@ def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generat
     regions["qoe_upload_mbps"]   = regions["qoe_upload_mbps"]   / 1_000_000
 
     log.info(
-        "      Regions by QoE tier:\n%s",
+        "      Regions by geographic cluster:\n%s",
         regions[["region_id", "season", "qoe_score", "visible_satellites",
                  "serving_satellites", "signal_loss_db",
                  "qoe_download_mbps", "qoe_upload_mbps", "qoe_latency_ms"]]
         .round(1)
         .to_string(index=False),
     )
-    # Return region summaries AND the full tiered df so assign_regions()
+    # Return region summaries AND the full clustered df so assign_regions()
     # can sample individual rows per customer instead of using region means.
     return regions, df
 

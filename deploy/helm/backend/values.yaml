@@ -48,7 +48,7 @@ service:
 
 # ── OpenShift Route ─────────────────────────────────────────────────────────────
 route:
-  enabled: true
+  enabled: false
   host: ""   # auto-assigned by OpenShift when empty
   tls:
     termination: edge

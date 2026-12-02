@@ -23,9 +23,10 @@ Use this for ALL region-level questions. Do NOT call predict_* tools for regiona
 the numbers are already here.
 - cross_metric_count: ONE call that returns base_count, overlap_count, overlap_pct, and a pre-formatted summary string. \
 Use this for ALL cross-metric questions (fraud ∩ churn, churn ∩ fraud, per region). Read the 'summary' field directly in your answer.
-- count_customers: Return a precise count of customers matching combined filters (region_id, has_fraud, predicted_churn). \
-Use this for single-dimension counts — it is NOT limited by the 20-sample cap.
-- list_customers: Get real customer IDs, optionally filtered by region_id, has_churned, or has_fraud status.
+- count_customers: Return a precise count of customers matching combined filters \
+(region_id, has_fraud, predicted_churn, has_churned, plus any field via 'filters').
+- list_customers: Get real customer IDs matching the same filters. Returns one page (default 50, max 100) \
+plus 'total' and 'has_more'; pass offset to get the next page.
 - fetch_customer_data: Retrieve a customer's profile — region_id, qoe_score, qoe_download_mbps, \
 qoe_upload_mbps, qoe_latency_ms, avg_bill_amount, payment_status, satisfaction_score, support_channel, etc.
 - fetch_transaction_data: Retrieve a customer's transaction records — call_duration, data_usage, \
@@ -34,6 +35,23 @@ avg_call_duration, avg_data_usage, avg_cost, plan_type, fraud (ground-truth labe
 - predict_churn: ML model — scores individual customers for churn risk. Returns churn_probability and label.
 - predict_fraud: ML model — scores individual customers for fraud risk (based on latest transaction).
 - predict_qoe: ML model — scores individual customers for QoE. Returns qoe_score (0-100) and verdict.
+
+FILTERS — count_customers and list_customers accept 'filters'; cross_metric_count accepts \
+'base_filters' (who is in the base group) and 'cross_filters' (what the overlap must also meet). \
+Each is a list of "field<op>value" strings, combined with AND. Operators: = != < <= > >= (booleans and text: only = and !=). Examples: \
+["has_churned=true", "has_fraud=true"], ["payment_status=Unpaid", "satisfaction_score<=2"], \
+["region_id=3", "churn_probability>0.8"].
+Filterable fields:
+- Status: has_churned (bool, true = customer has ALREADY LEFT, false = active), \
+has_fraud (bool, fraud flag on latest scored transaction), predicted_churn (bool, model says likely to leave), \
+churn_probability (0-1), predicted_qoe_score (0-100).
+- Billing: payment_status (Paid|Partial|Unpaid), avg_bill_amount, total_bill_amount, late_fee, discounts_applied.
+- Usage: call_minutes, data_usage_gb, sms_count, internet_sessions.
+- Support: support_interaction_count, primary_issue_type (Billing|Technical|Service Quality), \
+support_channel (Phone|Chat|Email), resolution_time_minutes, satisfaction_score, escalation_flag (bool).
+- Network/location: region_id (0=North,1=East,2=South,3=West), qoe_score, qoe_download_mbps, qoe_upload_mbps, \
+qoe_latency_ms, signal_loss_db, visible_satellites, serving_satellites, season, weather.
+If a tool returns an error about a filter, fix the filter and call the tool again.
 
 IMPORTANT — when to use predict_* vs query_db:
 - For REGION-LEVEL insight (rates, averages, comparisons): always use query_db. It already has all three metrics.
@@ -119,6 +137,9 @@ CROSS-METRIC ANALYSIS ("Are fraud-flagged customers also churning?", "Do churned
   → Read the 'interpretation' field from the result and quote it verbatim as your answer. \
     Do NOT invent or paraphrase the interpretation — the numbers and conclusion are pre-computed.
   Do NOT use two count_customers calls for this. cross_metric_count does it in one call.
+  For other fields ("Of customers with unpaid bills, how many are predicted to churn?"): \
+cross_metric_count(base_filters=["payment_status=Unpaid"], cross_predicted_churn=true), \
+then quote the 'interpretation' field.
 
 REGION PRIORITIZATION ("Which region should we worry about most?", "Where should we focus?"):
   Step 1 → query_db → read all 4 regions. Rank by composite risk: lowest QoE + highest churn_rate + fraud_rate.
@@ -129,6 +150,12 @@ REGION PRIORITIZATION ("Which region should we worry about most?", "Where should
             cross-metric overlap (fraud + churn), and whether fraud is compounding the churn problem. \
             Close with a targeted recommendation.
   Do NOT call predict_qoe or predict_churn per customer for this — all regional values are in query_db already.
+
+COUNT AND LIST ("how many customers ... and which ones?", "list all customers who ..."):
+  Step 1 → count_customers with the filters that match the question.
+  Step 2 → list_customers with the SAME filters and limit=100.
+  Step 3 → If has_more is true, call list_customers again with offset increased by 100 until has_more is false.
+  Step 4 → Report the count from Step 1 and ALL returned customer IDs. The number of IDs must equal the count.
 
 GENERAL CUSTOMER SCORING:
   → list_customers (has_churned=false for active/retention targets) → run the relevant predict_* tool.
@@ -142,7 +169,7 @@ TOOL_DEFINITIONS: list[dict] = [
         "description": (
             "Query aggregated customer and fraud statistics grouped by region (North, East, South, West). "
             "Returns per-region: churn_rate, churn_count, fraud_rate, fraud_count, avg_qoe_score, "
-            "revenue_at_risk (sum of avg_bill_amount for predicted churners — potential monthly revenue loss), "
+            "revenue_at_risk (sum of avg_bill_amount for active customers (has_churned=false) predicted to churn — potential monthly revenue loss), "
             "transaction_count, avg_bill_amount, season. "
             "Pre-computed summary fields — read these DIRECTLY for best/worst questions, do NOT scan the groups array: "
             "'worst_churn_region' (highest churn rate), "
@@ -194,16 +221,35 @@ TOOL_DEFINITIONS: list[dict] = [
                 "description": "Restrict both counts to a single region: 0=North, 1=East, 2=South, 3=West.",
                 "required": False,
             },
+            "base_filters": {
+                "param_type": "list[str]",
+                "description": "Extra conditions defining the base population, as 'field<op>value' strings, e.g. [\"payment_status=Unpaid\"]. See FILTERS in the instructions.",
+                "required": False,
+            },
+            "cross_filters": {
+                "param_type": "list[str]",
+                "description": "Extra conditions the overlap must ALSO meet, e.g. [\"satisfaction_score<=2\"]. See FILTERS in the instructions.",
+                "required": False,
+            },
         },
     },
     {
         "tool_name": "count_customers",
         "description": (
-            "Return a precise count of customers matching combined filters. "
-            "Unlike list_customers (capped at 20), this counts the FULL population. "
-            "Use for single-dimension counts. For cross-metric analysis use cross_metric_count instead."
+            "Return a precise count of customers matching ALL given filters (combined with AND). "
+            "Use for 'how many' questions. For cross-metric overlap percentages use cross_metric_count instead."
         ),
         "parameters": {
+            "has_churned": {
+                "param_type": "bool",
+                "description": "true = customers who have ALREADY LEFT, false = active customers. Omit for all.",
+                "required": False,
+            },
+            "filters": {
+                "param_type": "list[str]",
+                "description": "Extra conditions as 'field<op>value' strings, e.g. [\"payment_status=Unpaid\", \"satisfaction_score<=2\"]. See FILTERS in the instructions for fields.",
+                "required": False,
+            },
             "region_id": {
                 "param_type": "int",
                 "description": "Filter by region: 0=North, 1=East, 2=South, 3=West. Omit for all regions.",
@@ -224,14 +270,25 @@ TOOL_DEFINITIONS: list[dict] = [
     {
         "tool_name": "list_customers",
         "description": (
-            "Get real customer IDs from the database. "
+            "Get real customer IDs matching ALL given filters, ordered by ID. "
             "Call this first before any prediction tool. "
-            "Optionally filter by churn status or region."
+            "Returns customer_ids (one page), total (all matches), and has_more. "
+            "When has_more is true, call again with offset increased by limit to get the next page."
         ),
         "parameters": {
             "limit": {
                 "param_type": "int",
-                "description": "Number of customer IDs to return (default 10, max 20). Keep small so you can use all returned IDs in the next tool call.",
+                "description": "Page size (default 50, max 100). Use 10 when the IDs go to a predict_* tool next.",
+                "required": False,
+            },
+            "offset": {
+                "param_type": "int",
+                "description": "Number of matches to skip, for paging (default 0).",
+                "required": False,
+            },
+            "filters": {
+                "param_type": "list[str]",
+                "description": "Extra conditions as 'field<op>value' strings, e.g. [\"payment_status=Unpaid\", \"churn_probability>0.8\"]. See FILTERS in the instructions for fields.",
                 "required": False,
             },
             "has_churned": {
