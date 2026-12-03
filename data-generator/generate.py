@@ -261,6 +261,20 @@ def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generat
         random_state=int(rng.integers(2**31)),
     ).fit_predict(coords)
 
+    # KMeans numbers clusters arbitrarily; renumber them so IDs match the fixed
+    # names used by the frontend and agent (0=North, 1=East, 2=South, 3=West).
+    centres = df.groupby("cluster")[["latitude", "longitude"]].mean()
+    if n_regions == 4:
+        north = centres["latitude"].idxmax()
+        south = centres.drop(north)["latitude"].idxmin()
+        east, west = centres.drop([north, south])["longitude"].sort_values(ascending=False).index
+        mapping = {north: 0, east: 1, south: 2, west: 3}
+    else:
+        log.warning("      n_regions=%d: region names North/East/South/West assume 4 regions", n_regions)
+        order = centres["latitude"].sort_values(ascending=False).index
+        mapping = {cid: i for i, cid in enumerate(order)}
+    df["cluster"] = df["cluster"].map(mapping)
+
     def _mode(s):
         m = s.mode()
         return m.iloc[0] if not m.empty else ""
@@ -306,52 +320,51 @@ def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generat
 
 # ── Step 3 – Assign customers to regions (tunable QoE-churn coupling) ─────────
 def assign_regions(
-    customers:   pd.DataFrame,
-    regions:     pd.DataFrame,
-    starlink_df: pd.DataFrame,
-    coupling:    float,
-    rng:         np.random.Generator,
+    customers:      pd.DataFrame,
+    regions:        pd.DataFrame,
+    starlink_df:    pd.DataFrame,
+    coupling:       float,
+    worst_region:   int,
+    worst_quantile: float,
+    rng:            np.random.Generator,
 ) -> pd.DataFrame:
     """
-    coupling=0.0  random region assignment (no correlation with churn)
-    coupling=1.0  churned customers → worst-QoE regions; others → best-QoE regions
+    Place each customer in a geographic region and give them one real Starlink
+    reading from that region.
 
-    Each customer is assigned one individual starlink row sampled from within
-    their region cluster, so KServe receives diverse per-customer feature values
-    instead of identical region means.
+    coupling (0.0 = no link, 1.0 = strongest) controls the QoE-churn link:
+      - churned customers are (1 + 2*coupling)x as likely to be placed in worst_region
+      - within every region, churned customers get lower-quality readings
+    worst_region simulates an area with network problems: its customers draw
+    from the weakest worst_quantile of real readings in that area.
     """
-    n   = len(customers)
-    n_r = len(regions)
+    n          = len(customers)
+    region_ids = regions["region_id"].to_numpy()
+    if worst_region not in region_ids:
+        raise ValueError(f"--worst-region {worst_region} not in regions {sorted(region_ids)}")
 
-    churn   = customers["has_churned"].astype(float).values   # 0.0 or 1.0
-    noise   = rng.uniform(0.0, 1.0, n)
-    badness = coupling * churn + (1.0 - coupling) * noise     # higher → worse QoE
+    churn = customers["has_churned"].to_numpy(dtype=bool)
 
-    # rank[i] = position of customer i when badness is sorted ascending (0=least bad)
-    rank = np.argsort(np.argsort(badness))
+    churned_weights = np.where(region_ids == worst_region, 1.0 + 2.0 * coupling, 1.0)
+    assigned_cluster = np.where(
+        churn,
+        rng.choice(region_ids, size=n, p=churned_weights / churned_weights.sum()),
+        rng.choice(region_ids, size=n),
+    )
 
-    # Sort regions ascending: index 0 = worst QoE, index n_r-1 = best QoE
-    r_sorted = regions.sort_values("qoe_score").reset_index(drop=True)
+    # Position within the region's readings sorted by QoE: 0 = worst, 1 = best.
+    noise    = rng.uniform(0.0, 1.0, n)
+    badness  = coupling * churn + (1.0 - coupling) * noise
+    quantile = 1.0 - badness
+    quantile = np.where(assigned_cluster == worst_region, quantile * worst_quantile, quantile)
 
-    # Map rank to region: rank=n-1 (most bad) → region 0 (worst QoE)
-    region_pos = np.floor((1.0 - (rank + 0.5) / n) * n_r).astype(int)
-    region_pos = np.clip(region_pos, 0, n_r - 1)
-
-    # Actual cluster ID for each customer (r_sorted preserves original region_id)
-    assigned_cluster = r_sorted["region_id"].values[region_pos]
-
-    # Build a lookup: cluster_id → list of row indices in starlink_df
-    cluster_to_rows = {
-        cid: grp.index.tolist()
+    rows_by_qoe = {
+        cid: grp.sort_values("qoe_score").index.to_numpy()
         for cid, grp in starlink_df.groupby("cluster")
     }
-
-    # Sample one individual starlink row per customer from their assigned cluster.
-    # This gives each customer unique satellite conditions so KServe returns
-    # a spread of QoE predictions rather than identical region-mean scores.
     sampled_idx = np.array([
-        rng.choice(cluster_to_rows[cid])
-        for cid in assigned_cluster
+        rows_by_qoe[cid][min(int(q * len(rows_by_qoe[cid])), len(rows_by_qoe[cid]) - 1)]
+        for cid, q in zip(assigned_cluster, quantile)
     ])
     sampled = starlink_df.loc[sampled_idx].reset_index(drop=True)
 
@@ -373,14 +386,23 @@ def assign_regions(
     mean_qoe_churned    = out.loc[out["has_churned"],  "qoe_score"].mean()
     mean_qoe_notchurned = out.loc[~out["has_churned"], "qoe_score"].mean()
     log.info(
-        "[3/4] Region assignment | coupling=%.2f | "
+        "[3/4] Region assignment | coupling=%.2f worst_region=%d | "
         "mean QoE churned=%.1f  not-churned=%.1f | "
         "QoE range %.1f–%.1f | download %.0f–%.0f Mbps | latency %.0f–%.0f ms",
-        coupling,
+        coupling, worst_region,
         mean_qoe_churned, mean_qoe_notchurned,
         out["qoe_score"].min(), out["qoe_score"].max(),
         out["qoe_download_mbps"].min(), out["qoe_download_mbps"].max(),
         out["qoe_latency_ms"].min(),    out["qoe_latency_ms"].max(),
+    )
+    log.info(
+        "      Per region:\n%s",
+        out.groupby("region_id")
+        .agg(customers=("customer_id", "size"),
+             avg_qoe=("qoe_score", "mean"),
+             pct_churned=("has_churned", lambda s: s.mean() * 100))
+        .round(1)
+        .to_string(),
     )
     return out
 
@@ -550,13 +572,19 @@ def parse_args() -> argparse.Namespace:
                    help="Point-in-time snapshot date (YYYY-MM-DD). "
                         "Each customer gets the billing cycle nearest to this date. "
                         "Default 2021-06-01 (midpoint of 2020-2022 range) gives ~25%% churn rate.")
-    p.add_argument("--n-regions",      type=int,   default=10,
-                   help="Number of geographic Starlink clusters")
+    p.add_argument("--n-regions",      type=int,   default=4,
+                   help="Number of geographic Starlink clusters (4 matches the North/East/South/West names)")
     p.add_argument("--coupling",       type=float, default=0.5,
                    help="QoE-churn coupling: 0.0=random, 1.0=fully correlated")
     p.add_argument("--max-churn-rate", type=float, default=0.15,
-                   help="Cap has_churned=True to this fraction after region assignment "
+                   help="Cap has_churned=True to this fraction before region assignment "
                         "(default 0.15). Ensures active retention targets exist in every region.")
+    p.add_argument("--worst-region",   type=int,   default=0,
+                   help="Region simulated as having network problems (0=North, 1=East, 2=South, 3=West). "
+                        "This is a deliberate demo setting: geography alone does not drive QoE in the source data.")
+    p.add_argument("--worst-region-qoe-quantile", type=float, default=0.3,
+                   help="Worst-region customers draw from this weakest fraction of real readings in their area "
+                        "(0.3 ≈ average QoE around 68, below the agent's 70 threshold)")
     p.add_argument("--tx-strategy",    choices=["weighted", "uniform"], default="weighted",
                    help="Transaction-to-customer assignment strategy")
     p.add_argument("--seed",           type=int,   default=42,
@@ -589,11 +617,10 @@ def main() -> None:
 
     customers              = load_customers(args.local_churn, args.n_customers, args.snapshot_date, rng)
     regions, starlink_df   = build_regions(args.local_starlink, args.n_regions, rng)
-    customers              = assign_regions(customers, regions, starlink_df, args.coupling, rng)
 
-    # Cap has_churned=True to max_churn_rate so every region has active retention targets.
-    # The source dataset has ~46% churn; uncapped, high-coupling regions fill with
-    # already-churned customers leaving no active targets for the agent to act on.
+    # Cap has_churned=True to max_churn_rate BEFORE region assignment, so the
+    # QoE-churn link is built from each customer's final status. The source
+    # dataset has ~46% churn, which would leave few active retention targets.
     max_churned = max(1, int(len(customers) * args.max_churn_rate))
     churned_idx = customers.index[customers["has_churned"]].tolist()
     if len(churned_idx) > max_churned:
@@ -605,6 +632,9 @@ def main() -> None:
             len(churned_idx) / len(customers) * 100,
             max_churned / len(customers) * 100,
         )
+
+    customers = assign_regions(customers, regions, starlink_df, args.coupling,
+                               args.worst_region, args.worst_region_qoe_quantile, rng)
 
     transactions = load_transactions(args.local_rafm, args.n_transactions,
                                      customers, args.tx_strategy, rng)
