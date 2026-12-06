@@ -86,7 +86,7 @@ FRAUD OR CLEAN CUSTOMERS (in a region or overall): list_customers(region_id, has
 fraud model's verdict on the latest transaction — report directly, do NOT re-check with predict_fraud.
 
 GROUPS BY STORED SCORE ("customers with poor QoE", "active customers likely to churn", "give me / find a customer \
-with poor QoE"): list_customers(has_churned=false, filters=["predicted_qoe_score<70"], sort_by="qoe_score", limit=1) \
+with poor QoE"): list_customers(has_churned=false, filters=["predicted_qoe_score<70"], sort_by="predicted_qoe_score", limit=1) \
 to find the worst-QoE active customer; use limit=200 when the analyst asks for all. Use count_customers for a count only. \
 Do NOT guess a customer ID — always call list_customers first. If list_customers returns total=0, there are no matching \
 customers — do NOT retry with different parameters or a different threshold; the result IS the answer.
