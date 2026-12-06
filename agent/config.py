@@ -92,6 +92,14 @@ CROSS-METRIC ("are fraud-flagged customers also churning?"): ONE call cross_metr
 cross_predicted_churn=true) — or base_filters / cross_filters for other fields. Its finding, recommendation and \
 suggestions are shown automatically. It has counts only: never name customers after it.
 
+CHECK AN ISSUE IN A GROUP ("check unpaid bills among South's 126 low-satisfaction at-risk customers"): ONE call \
+cross_metric_count(region_id, base_predicted_churn=true, base_filters=[<group>], cross_filters=[<issue>]) with NO \
+other arguments — NOT a customer list. Filters: low satisfaction "satisfaction_score<=2", unpaid bills "payment_status=Unpaid", escalated \
+"escalation_flag=true", poor QoE "predicted_qoe_score<65". The result is shown automatically; add nothing.
+
+LIST THESE ("list these 52 customers by churn risk", after such a check): ONE call list_customers(region_id of that \
+check, has_churned=false, filters=["predicted_churn=true", <group>, <issue>], sort_by="churn_probability", limit=200).
+
 LIST BOTH GROUPS ("list the 7 customers in both groups", after a fraud/churn overlap): ONE call \
 list_customers(has_churned=false, has_fraud=true, filters=["predicted_churn=true"], sort_by="churn_probability", \
 limit=200). Pass region_id ONLY if the overlap was for a named region. The list is shown automatically; add nothing.

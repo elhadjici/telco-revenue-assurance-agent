@@ -211,3 +211,24 @@ class TestInvestigateChurnRankBy:
             investigate_churn(rank_by="revenue_at_risk")
 
         assert mock_get.call_args.kwargs["params"] == {"rank_by": "revenue_at_risk"}
+
+
+class TestCrossMetricFlagSanitizer:
+    def test_filler_false_flags_are_dropped_for_group_checks(self):
+        from agent.tools import cross_metric_count
+
+        with patch("agent.tools.httpx.get", return_value=_ok_response({})) as mock_get:
+            cross_metric_count(base_has_fraud="false", base_predicted_churn="true", cross_has_fraud="false",
+                               cross_predicted_churn="false", region_id=2,
+                               base_filters=["satisfaction_score<=2"], cross_filters=["payment_status=Unpaid"])
+
+        params = mock_get.call_args.kwargs["params"]
+        assert params == {"base_filters": ["satisfaction_score<=2"], "cross_filters": ["payment_status=Unpaid"],
+                          "base_predicted_churn": True, "region_id": 2}
+
+    def test_contradicting_flag_pair_keeps_the_true_side(self):
+        from agent.tools import _sane_overlap_flags
+
+        assert _sane_overlap_flags(True, False, False, True, False) == (True, None, None, True)
+        assert _sane_overlap_flags(False, None, True, None, False) == (None, None, True, None)
+        assert _sane_overlap_flags(False, None, None, True, False) == (False, None, None, True)   # "clean" kept

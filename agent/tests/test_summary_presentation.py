@@ -413,3 +413,51 @@ def test_lead_in_left_by_dropped_invented_ids_is_removed():
 def test_fragments_without_words_are_dropped():
     assert runner._clean_model_text("7.") == ""
     assert runner._clean_model_text("ok, done") == "Ok, done"
+
+
+def test_live_predictions_are_rendered_by_code():
+    churn = {"model": "churn", "predictions": [{"customer_id": "CUST0002346", "label": 1, "verdict": "Will Churn",
+                                                "churn_probability": 0.79054}]}
+    assert runner._shown_summary("predict_churn", churn) == "Live churn model: CUST0002346 — will churn (probability 79.1%)."
+    fraud = {"predictions": [{"customer_id": "A", "label": 0}, {"customer_id": "B", "label": 1}]}
+    assert runner._shown_summary("predict_fraud", fraud) == (
+        "Live fraud model:\n- A — no fraud on the latest transaction\n- B — fraud on the latest transaction")
+    qoe = {"predictions": [{"customer_id": "C", "qoe_score": 81.88, "verdict": "Good"}]}
+    assert runner._shown_summary("predict_qoe", qoe) == "Live QoE model: C — QoE 81.9 (Good)."
+    assert runner._shown_summary("predict_churn", {"error": "HTTP 500"}) is None
+
+
+def test_only_one_customer_list_per_answer_but_next_pages_allowed():
+    r = runner.AgentRunner.__new__(runner.AgentRunner)
+    r._sessions, r._real_ids, r._client = {}, {}, MagicMock()
+    a = {"region_id": "2", "filters": '["satisfaction_score<=2"]', "sort_by": "churn_probability"}
+    r._call_llm = AsyncMock(side_effect=[
+        ([{"call_id": "c1", "name": "list_customers", "arguments": a}], ""),
+        ([{"call_id": "c2", "name": "list_customers", "arguments": {**a, "offset": "100"}}], ""),
+        ([{"call_id": "c3", "name": "list_customers", "arguments": {**a, "filters": '["payment_status=Unpaid"]'}}], ""),
+        ([], ""),
+    ])
+    page = {"customer_ids": ["CUST0000001"], "values": [0.7], "sort_by": "churn_probability", "total": 101, "offset": 0}
+    r._execute_tool = AsyncMock(return_value=page)
+    events, history = _run(r, "Check unpaid bills among South's 126 low-satisfaction at-risk customers")
+    assert r._execute_tool.await_count == 2                     # first page + next page; the other list is refused
+    third = [json.loads(m["content"]) for m in history if m["role"] == "tool"][2]
+    assert "already shown" in third["error"]
+
+
+def test_echo_of_the_runner_instructions_is_dropped():
+    echo = ("The result has ALREADY been shown to the analyst word for word — summary, recommendation and suggested "
+            "next checks — so do NOT repeat, rephrase or explain any of it. Ask me about West next.")
+    assert runner._drop_instruction_echo(echo) == "Ask me about West next."
+
+
+def test_area_is_dropped_when_the_analyst_did_not_ask_for_it():
+    r = runner.AgentRunner.__new__(runner.AgentRunner)
+    r._sessions, r._real_ids, r._client = {}, {}, MagicMock()
+    r._call_llm = AsyncMock(side_effect=[
+        ([{"call_id": "c1", "name": "compare_customer", "arguments": {"customer_id": "CUST0002346", "area": "billing"}}], ""),
+        ([], ""),
+    ])
+    r._execute_tool = AsyncMock(return_value={"summary": "CUST0002346 (South, …)."})
+    _run(r, "Examine the top customer, CUST0002346")
+    assert "area" not in r._execute_tool.await_args.args[1]
