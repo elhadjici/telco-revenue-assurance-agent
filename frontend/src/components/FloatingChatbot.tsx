@@ -98,12 +98,18 @@ export function FloatingChatbot() {
         return assistantId;
       };
 
+      let responseComplete = false;
+      let receivedContent = false;
+
       for await (const event of streamTurn(sessionIdRef.current, trimmed)) {
         if (event.type === "text") {
+          receivedContent = true;
           appendToMessage(getAssistantId(), event.content);
         } else if (event.type === "tool_call") {
+          receivedContent = true;
           addMessage("tool", `Called ${event.name}`);
         } else if (event.type === "suggestions") {
+          responseComplete = true;
           setSuggestions(getAssistantId(), event.items);
         } else if (event.type === "error") {
           appendToMessage(getAssistantId(), `\n\n⚠️ ${event.content}`);
@@ -113,6 +119,10 @@ export function FloatingChatbot() {
       if (err instanceof SessionExpiredError) {
         sessionIdRef.current = null;
         addMessage("assistant", "Session expired — please send your message again.");
+      } else if (responseComplete) {
+        // Connection reset after the full response arrived — suppress the spurious error.
+      } else if (receivedContent) {
+        appendToMessage(getAssistantId(), "\n\n⚠️ Connection dropped — response may be incomplete.");
       } else {
         addMessage("assistant", `Error: ${err instanceof Error ? err.message : "Unknown error"}`);
       }

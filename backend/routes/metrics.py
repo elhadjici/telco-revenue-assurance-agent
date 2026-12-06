@@ -68,16 +68,16 @@ _REGION_SQL = text("""
     ORDER BY c.region_id
 """)
 
-# QoE distribution using the same fixed thresholds as the predictor service
-# (QOE_POOR_THRESHOLD=65, QOE_GOOD_THRESHOLD=80) for consistency.
+# QoE distribution for active customers only (has_churned=false), using the same thresholds as
+# the agent (Poor < 70, Fair 70–80, Good >= 80) so the dashboard and AI assistant are consistent.
 _QOE_SQL = text("""
     SELECT
         AVG(predicted_qoe_score)                                                            AS avg_qoe_score,
-        SUM(CASE WHEN predicted_qoe_score < 65 THEN 1 ELSE 0 END)                          AS poor,
-        SUM(CASE WHEN predicted_qoe_score >= 65 AND predicted_qoe_score < 80 THEN 1 ELSE 0 END) AS fair,
+        SUM(CASE WHEN predicted_qoe_score < 70 THEN 1 ELSE 0 END)                          AS poor,
+        SUM(CASE WHEN predicted_qoe_score >= 70 AND predicted_qoe_score < 80 THEN 1 ELSE 0 END) AS fair,
         SUM(CASE WHEN predicted_qoe_score >= 80 THEN 1 ELSE 0 END)                         AS good
     FROM customers
-    WHERE predicted_qoe_score IS NOT NULL
+    WHERE predicted_qoe_score IS NOT NULL AND NOT has_churned
 """)
 
 

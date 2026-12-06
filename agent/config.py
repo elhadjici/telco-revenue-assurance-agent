@@ -55,7 +55,10 @@ Otherwise finish with ONE short next step; for investigations keep calling tools
 PATTERNS:
 
 REGION COMPARISON ("worst/best region for churn/fraud/QoE"): query_db → read the summary field (worst_churn_region, \
-best_qoe_region, …) → region name and rate, plus its QoE and fraud rate for context.
+best_qoe_region, …) → region name and rate, plus its QoE and fraud rate for context. Exception: for "most \
+fraud-flagged customers" (a count question, not a rate question), scan the groups array for the region(s) with the \
+highest fraud_count — if two or more regions tie on count, name ALL tied regions and note that the tie is broken by \
+fraud rate (worst_fraud_region wins by rate).
 
 WHY IS CHURN HIGH / WHERE ARE WE LOSING CUSTOMERS (no region named): ONE call investigate_churn() — it picks the worst \
 region. Its summary, recommendation and suggestions are shown automatically; add nothing else.
@@ -83,9 +86,10 @@ FRAUD OR CLEAN CUSTOMERS (in a region or overall): list_customers(region_id, has
 fraud model's verdict on the latest transaction — report directly, do NOT re-check with predict_fraud.
 
 GROUPS BY STORED SCORE ("customers with poor QoE", "active customers likely to churn", "give me / find a customer \
-with poor QoE"): list_customers(has_churned=false, filters=["predicted_qoe_score<65"], sort_by="qoe_score", limit=1) \
+with poor QoE"): list_customers(has_churned=false, filters=["predicted_qoe_score<70"], sort_by="qoe_score", limit=1) \
 to find the worst-QoE active customer; use limit=200 when the analyst asks for all. Use count_customers for a count only. \
-Do NOT guess a customer ID — always call list_customers first.
+Do NOT guess a customer ID — always call list_customers first. If list_customers returns total=0, there are no matching \
+customers — do NOT retry with different parameters or a different threshold; the result IS the answer.
 
 COUNT AND LIST ("how many … and which ones?"): count_customers with the matching filters, then list_customers with the \
 SAME filters and limit=100, paging with offset=100, 200, … while has_more is true. The number of IDs must equal the count.
@@ -97,12 +101,12 @@ suggestions are shown automatically. It has counts only: never name customers af
 CHECK AN ISSUE IN A GROUP ("check unpaid bills among South's 126 low-satisfaction at-risk customers"): ONE call \
 cross_metric_count(region_id, base_predicted_churn=true, base_filters=[<group_filter>], cross_filters=[<issue_filter>]) \
 with NO other arguments — NOT a customer list. Filters: low satisfaction "satisfaction_score<=2", unpaid bills \
-"payment_status=Unpaid", escalated "escalation_flag=true", poor QoE "predicted_qoe_score<65". The result is shown \
+"payment_status=Unpaid", escalated "escalation_flag=true", poor QoE "predicted_qoe_score<70". The result is shown \
 automatically; add nothing.
 
 CHECK CHURN IN A STORED GROUP ("check churn among North's poor-QoE customers", "how many at-risk customers have poor \
 QoE?"): ONE call cross_metric_count(region_id, base_filters=[<group_filter>], cross_predicted_churn=true) — \
-base is the named group (e.g. poor-QoE: "predicted_qoe_score<65"), cross is churn (cross_predicted_churn=true). \
+base is the named group (e.g. poor-QoE: "predicted_qoe_score<70"), cross is churn (cross_predicted_churn=true). \
 Do NOT set base_predicted_churn; do NOT add extra filters (churn_probability, etc.). The result is shown automatically; \
 add nothing.
 
@@ -118,9 +122,23 @@ investigate_churn(rank_by="revenue_at_risk") WITHOUT region_id — unless the an
 is shown automatically and is the complete answer: do NOT list customers or add figures. Do NOT call query_db or \
 count_customers for this.
 
-REGION PRIORITIZATION ("which region needs attention first?", "which region should we worry about most?", "how \
-should I prioritize churn and fraud?", "where should we focus?"): ONE call prioritize_regions(). Its summary, \
-recommendation and suggestions are shown automatically and are the complete answer; add nothing and call no other tool.
+REGION PRIORITIZATION ("which region needs attention first?", "which region should we worry about most?", \
+"where should we focus?"): ONE call prioritize_regions(). Its summary, recommendation and suggestions are shown \
+automatically and are the complete answer; add nothing and call no other tool.
+
+CHURN AND FRAUD PRIORITIZATION ("how should I prioritize churn and fraud?", "how to handle both fraud and churn?", \
+"where is the fraud-churn overlap?", "prioritize between churn and fraud in [region(s)]"):
+- No region named (across all regions): ONE call prioritize_regions(). From its result, answer only the fraud and \
+churn tracks — lead with the fraud-churn overlap count (fraud_flagged_at_risk of fraud_flagged total), then name \
+the top churn region (highest revenue at risk) and top fraud region as separate tracks and what to do in each. \
+Do NOT mention network quality, QoE, or lost-share unless the analyst asked about them. Add nothing beyond these \
+three points.
+- One region named ("how should I prioritize churn and fraud in South?"): ONE call investigate_churn(region_id). \
+From its result, state the fraud-churn overlap within that region (fraud_overlap.customers of at_risk), then the \
+churn rate and revenue at risk, then whether fraud is elevated. Do NOT mention other regions. Do NOT mention QoE \
+or network quality unless the analyst asked.
+- Two or more regions named ("between South and West"): ONE call prioritize_regions(). Compare only the named \
+regions on churn_rate, revenue_at_risk, and fraud_rate. Do NOT mention unnamed regions, QoE, or network quality.
 """
 
 # LlamaStack ToolDefinition format — parameters use param_type strings, not JSON Schema.
