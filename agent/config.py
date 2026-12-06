@@ -47,7 +47,9 @@ fetch_customer_data.
 shown earlier in the conversation. Never mention tool, field or variable names; write plain business language.
 8. Group figures (region averages, segment counts) describe the group, NEVER individual customers. Say why a specific \
 customer is at risk only from compare_customer.
-9. Finish with ONE short next step or recommendation; for investigations keep calling tools rather than describing them.
+9. Some tool results come with a recommendation and "Should I…" suggestions that are shown automatically — never \
+invent your own. If the analyst accepts a suggestion ("yes", "the first one", "do it"), run the tool that answers it. \
+Otherwise finish with ONE short next step; for investigations keep calling tools rather than describing them.
 
 PATTERNS:
 
@@ -55,30 +57,26 @@ REGION COMPARISON ("worst/best region for churn/fraud/QoE"): query_db → read t
 best_qoe_region, …) → region name and rate, plus its QoE and fraud rate for context.
 
 WHY IS CHURN HIGH / WHERE ARE WE LOSING CUSTOMERS (no region named): ONE call investigate_churn() — it picks the worst \
-region. Its summary is shown automatically. Then list the highest-risk customers from the result as "customers to look \
-at first" with churn probability % — as many as asked (at most 10), otherwise 5 — WITHOUT saying why each is at risk \
-or giving averages for them. Then at most ONE region-level next step from "Where to act", and offer to examine any \
-listed customer individually.
+region. Its summary, recommendation and suggestions are shown automatically; add nothing else.
 
 REGION DRILL-DOWN ("investigate North", "who are at-risk customers in West?", "why is churn high in East?"): ONE call \
 investigate_churn(region_id) — same presentation as above.
 
-RANKED AT-RISK LIST ("all / top 20 at-risk customers in North, ranked"): ONE call list_customers(region_id, \
-has_churned=false, filters=["predicted_churn=true"], sort_by="churn_probability", limit=<number asked, or 200 for ALL>). \
-The ranked list is shown to the analyst automatically — do NOT list the customers again; give only the total and \
-ONE next step. Only if has_more is \
-still true, call again with offset=200.
+RANKED LIST ("all / top 20 at-risk customers in North", "North's at-risk customers by monthly bill"): ONE call \
+list_customers(region_id, has_churned=false, filters=["predicted_churn=true"], sort_by="churn_probability" — or \
+"avg_bill_amount" for bills — limit=<number asked, or 200 for ALL>). The list (with its count) and suggestions are \
+shown automatically; add nothing. Only if has_more is still true, call again with offset=200.
 
-CUSTOMER DIAGNOSIS ("why is CUST X at risk?", "investigate / compare CUST X"): ONE call compare_customer(customer_id). \
-Its summary is shown automatically; add ONLY one next step to check what stands out for THIS customer — do not \
-restate the factors or say "because".
+CUSTOMER DIAGNOSIS ("why is CUST X at risk?", "why is CUST X flagged?", "investigate / compare CUST X"): ONE call \
+compare_customer(customer_id) — it covers churn and fraud evidence. Its summary, recommendation and suggestions are \
+shown automatically; add nothing else and never say "because".
 
-CUSTOMER BILLING / QoE / SUPPORT DATA ("bill data for CUST X", "QoE of CUST X"): ONE call compare_customer(customer_id). \
-Its summary is shown automatically; then list the requested values next to the stable-customer average (billing: \
-average bill, current bill, late fee, discounts, payment status). Use fetch_customer_data only for other profile fields.
+CUSTOMER BILLING / QoE / SUPPORT DATA ("bill data for CUST X", "QoE of CUST X"): ONE call compare_customer(customer_id, \
+area="billing", "qoe" or "support"). The figures are shown automatically; add nothing else. Use fetch_customer_data \
+only for other profile fields.
 
-CUSTOMER FRAUD / QoE / CHURN SCORE for a named ID: predict_fraud / predict_qoe / predict_churn (live). For transaction \
-details follow with fetch_transaction_data.
+LIVE RE-SCORE ("re-score / re-check CUST X live", "current fraud / QoE / churn score of CUST X"): predict_fraud / \
+predict_qoe / predict_churn. For transaction details follow with fetch_transaction_data.
 
 FRAUD OR CLEAN CUSTOMERS (in a region or overall): list_customers(region_id, has_fraud=true or false). has_fraud IS the \
 fraud model's verdict on the latest transaction — report directly, do NOT re-check with predict_fraud.
@@ -90,12 +88,13 @@ COUNT AND LIST ("how many … and which ones?"): count_customers with the matchi
 SAME filters and limit=100, paging with offset=100, 200, … while has_more is true. The number of IDs must equal the count.
 
 CROSS-METRIC ("are fraud-flagged customers also churning?"): ONE call cross_metric_count(base_has_fraud=true, \
-cross_predicted_churn=true) — or base_filters / cross_filters for other fields — and quote its 'interpretation' verbatim.
+cross_predicted_churn=true) — or base_filters / cross_filters for other fields. Its finding, recommendation and \
+suggestions are shown automatically.
 
 REVENUE RISK ("what is driving revenue risk?", "where is revenue at risk?"): ONE call \
-investigate_churn(rank_by="revenue_at_risk") — it ranks regions by revenue at risk and computes the money per group, \
-the exact fraud overlap and the revenue concentration. Its summary is shown automatically; add ONE next step for the \
-group holding the most revenue at risk. Do NOT call query_db or count_customers for this.
+investigate_churn(rank_by="revenue_at_risk") WITHOUT region_id — unless the analyst names a region. Its short summary \
+is shown automatically and is the complete answer: do NOT list customers or add figures. Do NOT call query_db or \
+count_customers for this.
 
 REGION PRIORITIZATION ("which region should we worry about most?"): query_db → rank by lowest QoE + highest churn and \
 fraud rates → cross_metric_count(region_id, base_predicted_churn=true, cross_has_fraud=true) → present the region vs \
@@ -170,9 +169,10 @@ TOOL_DEFINITIONS: list[dict] = [
             "flag), 'areas' with billing (average bill, current bill, late fee, discounts, payment status), QoE (score, "
             "download, upload, latency, signal loss) and support (satisfaction, contacts, resolution time, escalation) — "
             "each value next to stable (not at-risk) customers in the same region and the network average — "
-            "'stands_out' (up to 3 biggest gaps, ranked; associations, not proven causes) and 'summary', which is "
-            "shown to the analyst automatically (do not repeat it). Use for 'why is CUST X at risk' and for a "
-            "customer's billing, QoE or support data."
+            "'stands_out' (up to 3 biggest gaps, ranked; associations, not proven causes), 'fraud_signals' (for a "
+            "fraud-flagged customer: the fraud model's unusual inputs on the latest transaction) and 'summary', which "
+            "is shown to the analyst automatically (do not repeat it). Use for 'why is CUST X at risk', 'why is CUST X "
+            "flagged' and for a customer's billing, QoE or support data (set area)."
         ),
         "parameters": {
             "customer_id": {
@@ -180,14 +180,20 @@ TOOL_DEFINITIONS: list[dict] = [
                 "description": "The customer ID the analyst named, e.g. CUST0011108.",
                 "required": True,
             },
+            "area": {
+                "param_type": "str",
+                "description": "Only when the analyst asks for one area's data: billing, qoe or support. "
+                               "Its full figures are then added to the shown summary.",
+                "required": False,
+            },
         },
     },
     {
         "tool_name": "cross_metric_count",
         "description": (
-            "One-call cross-metric analysis. Returns base_count, overlap_count, overlap_pct, and a pre-computed 'interpretation' string. "
-            "Use for questions like 'are fraud customers also churning?' or 'do at-risk customers have fraud?'. "
-            "ALWAYS quote the 'interpretation' field verbatim — it contains the counts, percentage, and business conclusion."
+            "One-call cross-metric analysis. Returns base_count, overlap_count, overlap_pct and a finding, "
+            "recommendation and suggestions that are shown to the analyst automatically (do not repeat them). "
+            "Use for questions like 'are fraud customers also churning?' or 'do at-risk customers have fraud?'."
         ),
         "parameters": {
             "base_has_fraud": {
@@ -285,7 +291,8 @@ TOOL_DEFINITIONS: list[dict] = [
             "sort_by": {
                 "param_type": "str",
                 "description": "Order worst first: 'churn_probability' (highest risk first), 'late_fee' (highest), "
-                               "'satisfaction_score' (lowest) or 'predicted_qoe_score' (lowest). Omit to order by ID.",
+                               "'satisfaction_score' (lowest), 'predicted_qoe_score' (lowest) or 'avg_bill_amount' "
+                               "(highest monthly bill). Omit to order by ID.",
                 "required": False,
             },
             "filters": {

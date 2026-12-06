@@ -206,11 +206,23 @@ def investigate_churn(region_id: int | None = None, rank_by: str | None = None) 
         return {"error": str(exc)}
 
 
-def compare_customer(customer_id: str) -> dict:
-    """One customer's billing, QoE and support values vs stable customers in their region."""
+_AREA_WORDS = (("bill", "billing"), ("pay", "billing"), ("qoe", "qoe"), ("network", "qoe"),
+               ("support", "support"), ("satisf", "support"))
+
+
+def _as_area(area: str | None) -> str | None:
+    """Map the model's wording ("bill data", "QoE", "support") to billing / qoe / support; else None."""
+    text = str(area or "").strip().lower()
+    return next((value for word, value in _AREA_WORDS if word in text), None)
+
+
+def compare_customer(customer_id: str, area: str | None = None) -> dict:
+    """One customer's billing, QoE and support values vs stable customers in their region, plus the
+    fraud model's unusual inputs when flagged. ``area`` adds that area's full figures to the summary."""
+    params = {"area": a} if (a := _as_area(area)) else None
     try:
         r = httpx.get(f"{_DATA_FETCH_URL}/customers/{quote(str(customer_id).strip(), safe='')}/compare",
-                      timeout=_TIMEOUT)
+                      params=params, timeout=_TIMEOUT)
         r.raise_for_status()
         return r.json()
     except httpx.HTTPStatusError as exc:

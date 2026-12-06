@@ -172,6 +172,18 @@ class TestCompareCustomer:
         with patch("agent.tools.httpx.get", return_value=_error_response(404, "Unknown customer X")):
             assert "404" in compare_customer("X")["error"]
 
+    @pytest.mark.parametrize("given, sent", [
+        ("billing", "billing"), ("bill data", "billing"), ("QoE", "qoe"), ("network quality", "qoe"),
+        ("support", "support"), ("satisfaction", "support"), ("fraud", None), ("", None), (None, None),
+    ])
+    def test_area_is_normalised_and_unknown_area_is_dropped(self, given, sent):
+        from agent.tools import compare_customer
+
+        with patch("agent.tools.httpx.get", return_value=_ok_response({})) as mock_get:
+            compare_customer("CUST0011108", area=given)
+
+        assert mock_get.call_args.kwargs["params"] == ({"area": sent} if sent else None)
+
 
 class TestListCustomersSort:
     def test_sort_by_is_forwarded(self):
