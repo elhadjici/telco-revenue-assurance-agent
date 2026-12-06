@@ -32,7 +32,8 @@ qoe_latency_ms, signal_loss_db, visible_satellites, serving_satellites, season, 
 If a tool returns an error about a filter, fix the filter and call the tool again.
 
 STORED vs LIVE PREDICTIONS: every customer is ALREADY scored by the churn, fraud and QoE models (stored, used by \
-query_db, investigate_churn, compare_customer, count_customers, cross_metric_count and list_customers). Use stored \
+query_db, prioritize_regions, investigate_churn, compare_customer, count_customers, cross_metric_count and \
+list_customers). Use stored \
 predictions for regions and groups. Call predict_* ONLY for customer IDs the analyst names (live model call).
 
 RULES:
@@ -89,16 +90,20 @@ SAME filters and limit=100, paging with offset=100, 200, … while has_more is t
 
 CROSS-METRIC ("are fraud-flagged customers also churning?"): ONE call cross_metric_count(base_has_fraud=true, \
 cross_predicted_churn=true) — or base_filters / cross_filters for other fields. Its finding, recommendation and \
-suggestions are shown automatically.
+suggestions are shown automatically. It has counts only: never name customers after it.
+
+LIST BOTH GROUPS ("list the 7 customers in both groups", after a fraud/churn overlap): ONE call \
+list_customers(has_churned=false, has_fraud=true, filters=["predicted_churn=true"], sort_by="churn_probability", \
+limit=200). Pass region_id ONLY if the overlap was for a named region. The list is shown automatically; add nothing.
 
 REVENUE RISK ("what is driving revenue risk?", "where is revenue at risk?"): ONE call \
 investigate_churn(rank_by="revenue_at_risk") WITHOUT region_id — unless the analyst names a region. Its short summary \
 is shown automatically and is the complete answer: do NOT list customers or add figures. Do NOT call query_db or \
 count_customers for this.
 
-REGION PRIORITIZATION ("which region should we worry about most?"): query_db → rank by lowest QoE + highest churn and \
-fraud rates → cross_metric_count(region_id, base_predicted_churn=true, cross_has_fraud=true) → present the region vs \
-overall (QoE, churn, revenue at risk), the fraud/churn overlap, and one recommendation.
+REGION PRIORITIZATION ("which region needs attention first?", "which region should we worry about most?", "how \
+should I prioritize churn and fraud?", "where should we focus?"): ONE call prioritize_regions(). Its summary, \
+recommendation and suggestions are shown automatically and are the complete answer; add nothing and call no other tool.
 """
 
 # LlamaStack ToolDefinition format — parameters use param_type strings, not JSON Schema.
@@ -108,11 +113,13 @@ TOOL_DEFINITIONS: list[dict] = [
         "tool_name": "query_db",
         "description": (
             "Query aggregated customer and fraud statistics grouped by region (North, East, South, West). "
-            "Returns per-region: churn_rate, churn_count, fraud_rate, fraud_count, avg_qoe_score, "
+            "Returns per-region: active_count (customers who have not left), churn_count (active customers predicted "
+            "to churn = at risk), churn_rate (churn_count / active_count), churned_count / churned_rate (customers "
+            "who have ALREADY LEFT — actual churn, not a prediction), fraud_rate, fraud_count, avg_qoe_score, "
             "revenue_at_risk (sum of avg_bill_amount for active customers (has_churned=false) predicted to churn — potential monthly revenue loss), "
             "transaction_count, avg_bill_amount, season. "
-            "'overall' holds the network-wide totals across ALL regions (customer_count, churn_count, churn_rate, "
-            "fraud_count, fraud_rate, avg_qoe_score, avg_bill_amount, revenue_at_risk) — use overall.churn_rate for "
+            "'overall' holds the network-wide totals across ALL regions (customer_count, active_count, churn_count, "
+            "churn_rate, churned_rate, fraud_count, fraud_rate, avg_qoe_score, avg_bill_amount, revenue_at_risk) — use overall.churn_rate for "
             "the overall or network churn rate and compare each region against it; never present a region's rate as the overall rate. "
             "Pre-computed summary fields — read these DIRECTLY for best/worst questions, do NOT scan the groups array: "
             "'worst_churn_region' (highest churn rate), "
@@ -130,6 +137,18 @@ TOOL_DEFINITIONS: list[dict] = [
                 "required": False,
             },
         },
+    },
+    {
+        "tool_name": "prioritize_regions",
+        "description": (
+            "Decide which region needs attention first across the three models, from stored predictions: churn "
+            "(active customers at risk, churn rate, revenue at risk), network quality (QoE, customers already lost) "
+            "and fraud (rate, cases, overlap with churn risk). Returns per-region figures, 'first', "
+            "'network_review', 'highest_fraud' and a 'summary', 'recommendation' and 'suggestions' that are shown "
+            "to the analyst automatically. Use for 'which region needs attention first' and 'how should I "
+            "prioritize churn and fraud'. No parameters."
+        ),
+        "parameters": {},
     },
     {
         "tool_name": "investigate_churn",

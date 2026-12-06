@@ -5,6 +5,8 @@ interface ChatMessage {
   id: number;
   role: "assistant" | "user" | "tool";
   content: string;
+  /** Next checks the agent offers after this answer; clicking one sends it as the next request. */
+  suggestions?: string[];
 }
 
 const SUGGESTED_QUESTIONS = [
@@ -67,9 +69,17 @@ export function FloatingChatbot() {
     );
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const setSuggestions = (id: number, suggestions: string[]) => {
+    setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, suggestions } : m)));
+  };
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const trimmed = question.trim();
+    void sendQuestion(question);
+  };
+
+  const sendQuestion = async (text: string) => {
+    const trimmed = text.trim();
     if (!trimmed || isStreaming) return;
 
     setQuestion("");
@@ -93,6 +103,8 @@ export function FloatingChatbot() {
           appendToMessage(getAssistantId(), event.content);
         } else if (event.type === "tool_call") {
           addMessage("tool", `Called ${event.name}`);
+        } else if (event.type === "suggestions") {
+          setSuggestions(getAssistantId(), event.items);
         } else if (event.type === "error") {
           appendToMessage(getAssistantId(), `\n\n⚠️ ${event.content}`);
         }
@@ -108,6 +120,9 @@ export function FloatingChatbot() {
       setIsStreaming(false);
     }
   };
+
+  // Only the newest answer's next checks stay clickable: older ones may no longer apply.
+  const latestSuggestionsId = [...messages].reverse().find((m) => m.suggestions?.length)?.id;
 
   const handleSuggestedQuestion = (q: string) => {
     setQuestion(q);
@@ -148,7 +163,22 @@ export function FloatingChatbot() {
           <div className="chat-messages" role="log" aria-live="polite">
             {messages.map((message) => (
               <article className={`chat-message ${message.role}`} key={message.id}>
-                {message.content}
+                {message.content.trim()}
+                {message.suggestions?.length ? (
+                  <div className="next-checks" role="group" aria-label="Suggested next checks">
+                    <span>Next checks</span>
+                    {message.suggestions.map((s) => (
+                      <button
+                        type="button"
+                        key={s}
+                        onClick={() => void sendQuestion(s)}
+                        disabled={isStreaming || message.id !== latestSuggestionsId}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </article>
             ))}
             <div ref={messagesEndRef} />
@@ -167,7 +197,7 @@ export function FloatingChatbot() {
             ))}
           </div>
 
-          <form className="chat-form" onSubmit={(e) => void handleSubmit(e)}>
+          <form className="chat-form" onSubmit={handleSubmit}>
             <label htmlFor="dashboard-assistant-question">Question</label>
             <input
               id="dashboard-assistant-question"

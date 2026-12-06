@@ -189,6 +189,18 @@ def predict_qoe(customer_ids: list[str]) -> dict | list:
     return result
 
 
+def prioritize_regions() -> dict:
+    """Which region needs attention first across churn, network quality and fraud."""
+    try:
+        r = httpx.get(f"{_DATA_FETCH_URL}/regions/priority", timeout=_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPStatusError as exc:
+        return {"error": f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 def investigate_churn(region_id: int | None = None, rank_by: str | None = None) -> dict:
     """One-call churn investigation for a region (default: worst by churn rate or revenue at risk)."""
     params: dict = {}

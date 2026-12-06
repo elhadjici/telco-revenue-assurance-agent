@@ -142,8 +142,9 @@ def test_short_ranked_lists_are_rendered_too():
     assert text.count("\n") == 10 and "10. CUST0000010" in text
 
 
-def test_unsorted_or_empty_lists_are_left_to_the_model():
-    assert runner._shown_summary("list_customers", {"customer_ids": ["C"] * 50, "total": 50}) is None
+def test_unsorted_lists_are_rendered_and_empty_lists_left_to_the_model():
+    assert runner._shown_summary("list_customers", {"customer_ids": ["C"] * 50, "total": 50}).startswith(
+        "Customers 1–50 of 50:\n1. C")
     assert runner._shown_summary("list_customers", _sorted_page(0, total=0)) is None
 
 
@@ -271,12 +272,29 @@ FULL = {"summary": "North: churn 9.0% vs 8.3% overall.",
         "comparison": {"at_risk": {"avg_qoe_score": 70.9}, "stable": {"avg_qoe_score": 70.8}}}
 
 
-def test_recommendation_and_suggestions_are_shown_after_the_summary():
+def test_recommendation_is_shown_after_the_summary_and_suggestions_are_not_in_the_text():
     text = runner._shown_summary("investigate_churn", FULL)
     assert text == ("North: churn 9.0% vs 8.3% overall.\n\n"
-                    "Recommendation: Retention outreach for the 117 at-risk customers with low satisfaction.\n\n"
-                    "Should I…\n- list the 149 at-risk customers in North by risk?\n"
-                    "- examine the highest-risk customer, CUST0011108?")
+                    "Recommendation: Retention outreach for the 117 at-risk customers with low satisfaction.")
+
+
+def test_suggestions_become_clickable_actions():
+    assert runner.suggestion_actions(FULL["suggestions"]) == [
+        "List the 149 at-risk customers in North by risk",
+        "Examine the highest-risk customer, CUST0011108"]
+    assert runner.suggestion_actions(None) == [] and runner.suggestion_actions(["", None]) == []
+
+
+def test_suggestions_event_follows_the_shown_answer():
+    events, _ = _run(_runner(FULL))
+    assert [e["type"] for e in events] == ["tool_call", "text", "suggestions", "text"]
+    assert "Should I" not in events[1]["content"]
+    assert events[2]["items"][0] == "List the 149 at-risk customers in North by risk"
+
+
+def test_no_suggestions_event_without_suggestions():
+    events, _ = _run(_runner({"summary": SUMMARY}))
+    assert "suggestions" not in [e["type"] for e in events]
 
 
 def test_model_echo_of_recommendation_or_suggestion_is_removed():
@@ -333,3 +351,65 @@ def test_long_conversation_stays_within_budget_without_dropping_questions():
               - runner._SAFETY_MARGIN_TOKENS - runner._FIXED_TOKENS)
     assert runner._estimate_tokens(history) <= budget
     assert sum(m["role"] == "user" for m in history) == 11        # nothing had to be dropped
+
+
+# ── repeated calls, region priority ───────────────────────────────────────────
+
+def test_call_key_ignores_arguments_left_at_their_default():
+    assert runner._call_key("query_db", {}) == runner._call_key("query_db", {"group_by": "region_id"})
+    assert runner._call_key("investigate_churn", {"region_id": "0"}) != runner._call_key("investigate_churn", {})
+
+
+def test_identical_repeated_call_is_not_run_twice():
+    r = runner.AgentRunner.__new__(runner.AgentRunner)
+    r._sessions, r._real_ids, r._client = {}, {}, MagicMock()
+    r._call_llm = AsyncMock(side_effect=[
+        ([{"call_id": "c1", "name": "query_db", "arguments": {}}], ""),
+        ([{"call_id": "c2", "name": "query_db", "arguments": {"group_by": "region_id"}}], ""),
+        ([], "Done."),
+    ])
+    r._execute_tool = AsyncMock(return_value={"groups": []})
+    events, history = _run(r, "Which region?")
+    assert r._execute_tool.await_count == 1
+    second = [json.loads(m["content"]) for m in history if m["role"] == "tool"][1]
+    assert "already made" in second["error"]
+
+
+def test_prioritize_regions_is_presented_by_code():
+    result = {"summary": "South needs attention first.", "recommendation": "Start retention in South.",
+              "suggestions": ["Should I investigate churn in South?"]}
+    assert runner._shown_summary("prioritize_regions", result) == (
+        "South needs attention first.\n\nRecommendation: Start retention in South.")
+    assert "do NOT rank regions" in runner._with_presentation_note("prioritize_regions", result)["note_for_assistant"]
+    assert "prioritize_regions" in runner.TOOL_MAP
+
+
+def test_invented_customer_ids_are_dropped():
+    history = [{"role": "user", "content": "Are fraud-flagged customers also churning?"},
+               {"role": "tool", "content": json.dumps({"summary": "7 of 171 fraud-flagged customers ...",
+                                                       "note_for_assistant": "x"})}]
+    reply = "The 7 customers in both groups are: CUST0002346, CUST0004660. Want the list?"
+    assert runner._drop_unknown_ids(reply, history) == "Want the list?"
+
+
+def test_customer_ids_seen_in_results_or_asked_by_the_analyst_are_kept():
+    history = [{"role": "user", "content": "Why is CUST0001608 flagged?"},
+               {"role": "tool", "content": json.dumps({"customer_ids": ["CUST0011108"]})}]
+    reply = "CUST0011108 is first; CUST0001608 is the one you asked about."
+    assert runner._drop_unknown_ids(reply, history) == reply
+
+
+def test_unsorted_list_is_rendered_with_ids_only():
+    text = runner._ranked_list_text({"customer_ids": ["CUST0000001", "CUST0000002"], "total": 2, "offset": 0})
+    assert text == "Customers 1–2 of 2:\n1. CUST0000001\n2. CUST0000002"
+    assert runner._ranked_list_text({"customer_ids": [], "total": 0}) is None
+
+
+def test_lead_in_left_by_dropped_invented_ids_is_removed():
+    history = [{"role": "tool", "content": json.dumps({"summary": "7 of 171 ...", "note_for_assistant": "x"})}]
+    assert runner._drop_unknown_ids("The 7 customers in both groups are:\nCUST0002346, CUST0004660.", history) == ""
+
+
+def test_fragments_without_words_are_dropped():
+    assert runner._clean_model_text("7.") == ""
+    assert runner._clean_model_text("ok, done") == "Ok, done"
