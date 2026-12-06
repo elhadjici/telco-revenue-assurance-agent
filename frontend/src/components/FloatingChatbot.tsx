@@ -86,20 +86,20 @@ export function FloatingChatbot() {
     setIsStreaming(true);
     addMessage("user", trimmed);
 
+    let assistantId: number | null = null;
+    const getAssistantId = () => {
+      if (assistantId === null) assistantId = addMessage("assistant", "");
+      return assistantId;
+    };
+
+    let responseComplete = false;
+    let receivedContent = false;
+
     try {
       // Create session on first message; auto-recreate if session expired
       if (!sessionIdRef.current) {
         sessionIdRef.current = await createSession();
       }
-
-      let assistantId: number | null = null;
-      const getAssistantId = () => {
-        if (assistantId === null) assistantId = addMessage("assistant", "");
-        return assistantId;
-      };
-
-      let responseComplete = false;
-      let receivedContent = false;
 
       for await (const event of streamTurn(sessionIdRef.current, trimmed)) {
         if (event.type === "text") {
