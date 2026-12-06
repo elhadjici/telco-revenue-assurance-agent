@@ -82,8 +82,10 @@ predict_qoe / predict_churn. For transaction details follow with fetch_transacti
 FRAUD OR CLEAN CUSTOMERS (in a region or overall): list_customers(region_id, has_fraud=true or false). has_fraud IS the \
 fraud model's verdict on the latest transaction — report directly, do NOT re-check with predict_fraud.
 
-GROUPS BY STORED SCORE ("customers with poor QoE", "active customers likely to churn"): list_customers / count_customers \
-with filters such as ["predicted_qoe_score<65"], ["predicted_churn=true"], has_churned=false.
+GROUPS BY STORED SCORE ("customers with poor QoE", "active customers likely to churn", "give me / find a customer \
+with poor QoE"): list_customers(has_churned=false, filters=["predicted_qoe_score<65"], sort_by="qoe_score", limit=1) \
+to find the worst-QoE active customer; use limit=200 when the analyst asks for all. Use count_customers for a count only. \
+Do NOT guess a customer ID — always call list_customers first.
 
 COUNT AND LIST ("how many … and which ones?"): count_customers with the matching filters, then list_customers with the \
 SAME filters and limit=100, paging with offset=100, 200, … while has_more is true. The number of IDs must equal the count.
@@ -93,9 +95,16 @@ cross_predicted_churn=true) — or base_filters / cross_filters for other fields
 suggestions are shown automatically. It has counts only: never name customers after it.
 
 CHECK AN ISSUE IN A GROUP ("check unpaid bills among South's 126 low-satisfaction at-risk customers"): ONE call \
-cross_metric_count(region_id, base_predicted_churn=true, base_filters=[<group>], cross_filters=[<issue>]) with NO \
-other arguments — NOT a customer list. Filters: low satisfaction "satisfaction_score<=2", unpaid bills "payment_status=Unpaid", escalated \
-"escalation_flag=true", poor QoE "predicted_qoe_score<65". The result is shown automatically; add nothing.
+cross_metric_count(region_id, base_predicted_churn=true, base_filters=[<group_filter>], cross_filters=[<issue_filter>]) \
+with NO other arguments — NOT a customer list. Filters: low satisfaction "satisfaction_score<=2", unpaid bills \
+"payment_status=Unpaid", escalated "escalation_flag=true", poor QoE "predicted_qoe_score<65". The result is shown \
+automatically; add nothing.
+
+CHECK CHURN IN A STORED GROUP ("check churn among North's poor-QoE customers", "how many at-risk customers have poor \
+QoE?"): ONE call cross_metric_count(region_id, base_filters=[<group_filter>], cross_predicted_churn=true) — \
+base is the named group (e.g. poor-QoE: "predicted_qoe_score<65"), cross is churn (cross_predicted_churn=true). \
+Do NOT set base_predicted_churn; do NOT add extra filters (churn_probability, etc.). The result is shown automatically; \
+add nothing.
 
 LIST THESE ("list these 52 customers by churn risk", after such a check): ONE call list_customers(region_id of that \
 check, has_churned=false, filters=["predicted_churn=true", <group>, <issue>], sort_by="churn_probability", limit=200).
