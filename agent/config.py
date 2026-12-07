@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-OGX_URL = os.getenv("OGX_URL", "http://llamastack:8321")
+OGX_URL = os.getenv("OGX_URL", "http://ogx-ai:8321")
 OGX_MODEL_ID = os.getenv("OGX_MODEL_ID", "vllm-inference/llama-3.1-8b-instruct")
 
 SYSTEM_PROMPT = """\
@@ -121,6 +121,21 @@ check, has_churned=false, filters=["predicted_churn=true", <group>, <issue>], so
 LIST BOTH GROUPS ("list the 7 customers in both groups", after a fraud/churn overlap): ONE call \
 list_customers(has_churned=false, has_fraud=true, filters=["predicted_churn=true"], sort_by="churn_probability", \
 limit=200). Pass region_id ONLY if the overlap was for a named region. The list is shown automatically; add nothing.
+
+QOE-CHURN LINK ("is network quality driving churn?", "check churn among [region]'s poor-QoE customers", \
+"how many poor-QoE customers are at risk of churn?"): \
+ONE call cross_metric_count(region_id if named, base_filters=["predicted_qoe_score<70"], cross_predicted_churn=true). \
+Its finding, recommendation and suggestions are shown automatically; add nothing. \
+If the overlap is high, the analyst can follow with list_customers to see those customers. \
+Feature evidence: when investigating a specific poor-QoE at-risk customer, compare_customer will show \
+latency, download speed, satisfaction and support contacts — the QoE signal runs through all three.
+
+FRAUD-CHURN LINK IN A REGION ("check the fraud-churn overlap in North", "are North's at-risk customers fraud-flagged?", \
+"how many fraud-flagged customers in [region] are also at churn risk?"): \
+ONE call cross_metric_count(region_id, base_predicted_churn=true, cross_has_fraud=true). \
+Its finding and suggestions are shown automatically; add nothing. \
+If overlap is high, it means fraud and churn hit the same customers — billing disputes or unusual usage patterns \
+driving both signals; follow with compare_customer on a specific customer to see the feature evidence.
 
 REVENUE RISK ("what is driving revenue risk?", "where is revenue at risk?"): ONE call \
 investigate_churn(rank_by="revenue_at_risk") WITHOUT region_id — unless the analyst names a region. Its short summary \

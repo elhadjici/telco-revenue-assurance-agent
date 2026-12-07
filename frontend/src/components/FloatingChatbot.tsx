@@ -9,10 +9,10 @@ interface ChatMessage {
   suggestions?: string[];
 }
 
-const SUGGESTED_QUESTIONS = [
+const STARTER_QUESTIONS = [
   "What is driving revenue risk?",
   "Which region needs attention first?",
-  "How should I prioritize churn and fraud?",
+  "Are fraud-flagged customers also at risk of churn?",
 ];
 
 export function FloatingChatbot() {
@@ -26,6 +26,7 @@ export function FloatingChatbot() {
   ]);
   const [question, setQuestion] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [hasInteracted, setHasInteracted] = useState(false);
   const sessionIdRef = useRef<string | null>(null);
   const messageIdRef = useRef(1);
   const launcherRef = useRef<HTMLButtonElement>(null);
@@ -82,6 +83,7 @@ export function FloatingChatbot() {
     const trimmed = text.trim();
     if (!trimmed || isStreaming) return;
 
+    setHasInteracted(true);
     setQuestion("");
     setIsStreaming(true);
     addMessage("user", trimmed);
@@ -194,18 +196,20 @@ export function FloatingChatbot() {
             <div ref={messagesEndRef} />
           </div>
 
-          <div className="chat-suggestions" aria-label="Suggested questions">
-            {SUGGESTED_QUESTIONS.map((q) => (
-              <button
-                type="button"
-                key={q}
-                onClick={() => handleSuggestedQuestion(q)}
-                disabled={isStreaming}
-              >
-                {q}
-              </button>
-            ))}
-          </div>
+          {!hasInteracted && (
+            <div className="chat-suggestions" aria-label="Starter questions">
+              {STARTER_QUESTIONS.map((q) => (
+                <button
+                  type="button"
+                  key={q}
+                  onClick={() => handleSuggestedQuestion(q)}
+                  disabled={isStreaming}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          )}
 
           <form className="chat-form" onSubmit={handleSubmit}>
             <label htmlFor="dashboard-assistant-question">Question</label>
