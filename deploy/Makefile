@@ -41,6 +41,7 @@ S3_SECRET_KEY     ?= s4secret
 
 # ── Container image registry ───────────────────────────────────────────────────
 IMAGE_REGISTRY     ?= quay.io/rh-ai-quickstart
+VERSION            ?= 0.1.0
 CURRENT_GIT_BRANCH  = $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
 IMAGE_TAG          ?= $(if $(filter main,$(CURRENT_GIT_BRANCH)),$(VERSION),$(VERSION)-dev)
 override IMAGE_PREFIX := telco-revenue-assurance-agent
@@ -55,25 +56,61 @@ SCORING_IMAGE ?= $(if $(IMAGE_REGISTRY),$(IMAGE_REGISTRY)/$(IMAGE_PREFIX)-scorin
 # LLM_URL: vLLM-compatible base URL for OGX-AI.  Can be in-cluster or external.
 #   make deploy-ogx-ai LLM_URL=http://llama-3-1-8b-instruct-vllm.showcase.svc:80/v1
 # LLM_API_TOKEN: bearer token for endpoints that require authentication (optional).
-# LLM_MODEL_NAME: model identifier served at LLM_URL (HuggingFace-style, e.g. meta-llama/Llama-3.1-8B-Instruct).
-#   The model key is derived automatically as LLM_MODEL_KEY.
-#   Override: make deploy-backend LLM_MODEL_NAME=mistralai/Mistral-7B-Instruct-v0.3
+# LLM_MODEL_NAME:
+#   Remote LLM (LLM_URL set): exact model name the endpoint serves (see <LLM_URL>/models).
+#   Local LLM: selects an entry of helm/llm-service/values.yaml, either by its key
+#   (llama-3-3-70b-instruct) or by a Hugging Face name that maps to it
+#   (meta-llama/Llama-3.3-70B-Instruct). The model ID comes from that entry.
+# LLM_MODEL_ID: local LLM only, optional. Overrides the entry's model ID (Hugging Face
+#   repo); required for keys not in the chart, which then get the chart's generic settings.
+#   make deploy LLM_MODEL_NAME=my-model LLM_MODEL_ID=org/repo
 LLM_NAMESPACE  ?= $(NAMESPACE)
 HF_TOKEN       ?=
-LLM_URL        ?=
-LLM_API_TOKEN  ?=
+LLM_URL              ?=
+LLM_API_TOKEN        ?=
+# LLM_API_TOKEN_SECRET: name of an existing K8s Secret with key LLM_API_TOKEN.
+# Preferred over LLM_API_TOKEN in CI — the token is injected as an env var via
+# extraSecretRefs and never appears on the Helm command line or in job logs.
+LLM_API_TOKEN_SECRET ?=
+# Recipes read the token from the environment, never from the command line.
+export LLM_API_TOKEN
+# Local LLM: Secret (key LLM_API_TOKEN) shared by vLLM (VLLM_API_KEY) and OGX-AI.
+# An existing LLM_API_TOKEN_SECRET wins; otherwise make creates llm-api-token from LLM_API_TOKEN.
+_local_token_secret = $(or $(LLM_API_TOKEN_SECRET),$(if $(LLM_API_TOKEN),llm-api-token))
+# Secret OGX-AI reads its token from: remote keeps today's behaviour (only LLM_API_TOKEN_SECRET).
+_ogx_token_secret   = $(if $(LLM_URL),$(LLM_API_TOKEN_SECRET),$(_local_token_secret))
+# Creates/updates llm-api-token in namespace $(1) (local LLM with LLM_API_TOKEN only).
+# The value is piped from the environment, so it never appears in a command or log.
+_ensure_local_token_secret = $(if $(and $(if $(LLM_URL),,local),$(if $(LLM_API_TOKEN_SECRET),,$(LLM_API_TOKEN))),\
+  printf '%s' "$$LLM_API_TOKEN" | oc create secret generic llm-api-token --from-file=LLM_API_TOKEN=/dev/stdin \
+    -n $(1) --dry-run=client -o yaml | oc apply -f - >/dev/null && echo "Secret llm-api-token updated in $(1) (value hidden)",true)
 LLM_MODEL_NAME ?= meta-llama/Llama-3.1-8B-Instruct
+LLM_MODEL_ID   ?=
 # LLM_MODEL_KEY: Helm values key derived from LLM_MODEL_NAME (strip namespace prefix,
-# lowercase, dots/underscores → dashes).  Matches the named entry in ogx-ai values.yaml
-# (e.g. llama-3-1-8b-instruct).  Used to enable the model and set its URL in OGX-AI.
+# lowercase, dots/underscores → dashes), e.g. llama-3-1-8b-instruct. A name already
+# in key form maps to itself.
 LLM_MODEL_KEY  = $(shell echo "$(LLM_MODEL_NAME)" | sed 's|.*/||' | tr '[:upper:]' '[:lower:]' | sed 's/[._]/-/g')
 # _ogx_llm_url: vLLM base URL passed to OGX-AI.  When LLM_URL is set (remote LLM),
 # use it directly.  Otherwise fall back to the in-cluster llm-service URL built from
 # the model key (requires deploy-llm-service to have created <key>-vllm Service).
 _ogx_llm_url   = $(or $(LLM_URL),http://$(LLM_MODEL_KEY)-vllm.$(LLM_NAMESPACE).svc.cluster.local/v1)
-# OGX_MODEL_ID: model ID the backend sends to OGX-AI when making inference calls.
-# Matches models.<LLM_MODEL_KEY>.id in the ogx-ai Helm values (e.g. meta-llama/Llama-3.1-8B-Instruct).
-OGX_MODEL_ID   ?= $(LLM_MODEL_KEY)/$(LLM_MODEL_NAME)
+# Flags shared by deploy-llm-service and the model ID lookup, so the lookup always
+# reflects exactly what the real install receives (including LLM_MODEL_ID).
+_llm_service_flags = --set device=gpu --set models.$(LLM_MODEL_KEY).enabled=true \
+  $(if $(LLM_MODEL_ID),--set-string "models.$(LLM_MODEL_KEY).id=$(LLM_MODEL_ID)")
+# Local model ID: the --model value vLLM would receive, read from Helm's own rendering.
+_local_model_id = $(shell helm template llm-service helm/llm-service $(_llm_service_flags) 2>/dev/null \
+  | grep -A1 -- '- --model$$' | tail -1 | sed 's/^ *- *//')
+# _model_id: the model name vLLM serves, OGX-AI registers and the backend requests.
+_model_id = $(if $(LLM_URL),$(LLM_MODEL_NAME),$(_local_model_id))
+# Stops a local deploy early when LLM_MODEL_NAME matches no chart entry and no LLM_MODEL_ID is given.
+_check_local_model = $(if $(LLM_URL),true,test -n "$(_model_id)" || { \
+  echo "Unknown local model '$(LLM_MODEL_NAME)' (key '$(LLM_MODEL_KEY)'): not in helm/llm-service/values.yaml."; \
+  echo "Use one of these keys, or pass LLM_MODEL_ID=<org/repo>:"; \
+  sed -n '/^models:/,/^[^ ]/p' helm/llm-service/values.yaml | grep -E '^  [a-z0-9.-]+:$$' | sed 's/^  /  - /; s/:$$//'; \
+  exit 1; })
+# OGX_MODEL_ID: model ID the backend sends to OGX-AI (<provider key>/<model ID>).
+OGX_MODEL_ID   ?= $(LLM_MODEL_KEY)/$(_model_id)
 
 # ── Phony targets ──────────────────────────────────────────────────────────────
 .PHONY: build-all deploy-all deploy-storage deploy-app undeploy-all \
@@ -134,8 +171,11 @@ build-scoring:
 # ── Deploy targets (individual) ─────────────────────────────────────────────────
 # Each target can be run standalone. deploy-all chains them in dependency order.
 
+# Recipes that carry credentials are prefixed with @ so Make does not echo
+# them into terminal output or CI logs; a short note is printed instead.
 deploy-aws-compatible-storage:
-	helm upgrade --install aws-compatible-storage helm/aws-compatible-storage \
+	@echo "helm upgrade --install aws-compatible-storage -n $(S4_NAMESPACE) (credentials hidden)"
+	@helm upgrade --install aws-compatible-storage helm/aws-compatible-storage \
 	  -n $(S4_NAMESPACE) \
 	  --set aws-compatible-storage.storage.data.storageClass=$(STORAGE_CLASS) \
 	  --set aws-compatible-storage.s3.accessKeyId=$(S3_ACCESS_KEY) \
@@ -155,10 +195,11 @@ deploy-namespace:
 	  --overwrite
 
 deploy-secrets: deploy-data-connection
-	oc create secret generic $(DB_SECRET) \
+	@echo "Creating secrets $(DB_SECRET) and dashboard-dspa-secret in $(NAMESPACE) (values hidden)"
+	@oc create secret generic $(DB_SECRET) \
 	  --from-literal=DATABASE_URL="postgresql://$(PGVECTOR_USER):$(PGVECTOR_PASSWORD)@postgres.$(NAMESPACE).svc.cluster.local:5432/$(PGVECTOR_DBNAME)" \
 	  -n $(NAMESPACE) --dry-run=client -o yaml | oc apply -f -
-	oc create secret generic dashboard-dspa-secret \
+	@oc create secret generic dashboard-dspa-secret \
 	  --from-literal=AWS_ACCESS_KEY_ID=$(S3_ACCESS_KEY) \
 	  --from-literal=AWS_SECRET_ACCESS_KEY=$(S3_SECRET_KEY) \
 	  -n $(NAMESPACE) --dry-run=client -o yaml | oc apply -f -
@@ -170,7 +211,8 @@ deploy-secrets: deploy-data-connection
 # opendatahub.io/dashboard=true to recognise the secret as a data connection
 # and populate the agent's models.json.
 deploy-data-connection:
-	oc create secret generic my-data-connection \
+	@echo "Creating secret my-data-connection in $(NAMESPACE) (values hidden)"
+	@oc create secret generic my-data-connection \
 	  --from-literal=AWS_ACCESS_KEY_ID=$(S3_ACCESS_KEY) \
 	  --from-literal=AWS_SECRET_ACCESS_KEY=$(S3_SECRET_KEY) \
 	  --from-literal=AWS_S3_BUCKET=$(S3_BUCKET) \
@@ -190,7 +232,8 @@ deploy-data-connection:
 	  -n $(NAMESPACE) --overwrite
 
 deploy-pgvector:
-	helm upgrade --install pgvector helm/pgvector \
+	@echo "helm upgrade --install pgvector -n $(NAMESPACE) image=$(PGVECTOR_IMAGE) (credentials hidden)"
+	@helm upgrade --install pgvector helm/pgvector \
 	  -n $(NAMESPACE) \
 	  -f values/postgres/values-showcase.yaml \
 	  --set secret.user=$(PGVECTOR_USER) \
@@ -246,24 +289,38 @@ deploy-predictor:
 	  --set qoe.artifacts.endpoint=$(S3_SCHEME)://$(S3_HOST):$(S3_PORT) \
 	  $(if $(call img,predictor),--set image.repository=$(call img,predictor) --set image.tag=$(IMAGE_TAG))
 
+# Models outside helm/llm-service/values.yaml (selected with LLM_MODEL_ID) get no
+# per-model args or resources: no tool-calling args (--enable-auto-tool-choice,
+# --tool-call-parser), 1 GPU and generic memory, so the agent's tool calls may fail.
 deploy-llm-service:
+	@$(_check_local_model)
 	oc new-project $(LLM_NAMESPACE) 2>/dev/null || true
-	helm upgrade --install llm-service helm/llm-service \
-	  --set device=gpu \
-	  --set models.$(LLM_MODEL_KEY).enabled=true \
-	  --set secret.hf_token=$(HF_TOKEN) \
-	  $(if $(LLM_API_TOKEN),--set "models.$(LLM_MODEL_KEY).args[0]=--api-key" --set "models.$(LLM_MODEL_KEY).args[1]=$(LLM_API_TOKEN)") \
+	@$(call _ensure_local_token_secret,$(LLM_NAMESPACE))
+	@echo "helm upgrade --install llm-service -n $(LLM_NAMESPACE) key=$(LLM_MODEL_KEY) model=$(_model_id) (tokens hidden)"
+	@helm upgrade --install llm-service helm/llm-service \
+	  $(_llm_service_flags) \
+	  $(if $(HF_TOKEN),--set secret.hf_token=$(HF_TOKEN)) \
+	  $(if $(_local_token_secret),--set "models.$(LLM_MODEL_KEY).env[0].name=VLLM_API_KEY" \
+	    --set "models.$(LLM_MODEL_KEY).env[0].valueFrom.secretKeyRef.name=$(_local_token_secret)" \
+	    --set "models.$(LLM_MODEL_KEY).env[0].valueFrom.secretKeyRef.key=LLM_API_TOKEN") \
 	  -n $(LLM_NAMESPACE)
 
 undeploy-llm-service:
 	helm uninstall llm-service -n $(LLM_NAMESPACE) || true
+	oc delete secret llm-api-token -n $(LLM_NAMESPACE) --ignore-not-found
 
 deploy-ogx-ai:
-	helm upgrade --install ogx-ai helm/ogx-ai \
+	@$(_check_local_model)
+	@$(call _ensure_local_token_secret,$(NAMESPACE))
+	@echo "helm upgrade --install ogx-ai -n $(NAMESPACE) model=$(_model_id) url=$(_ogx_llm_url) (token hidden)"
+	@helm upgrade --install ogx-ai helm/ogx-ai \
 	  -n $(NAMESPACE) \
 	  --set models.$(LLM_MODEL_KEY).enabled=true \
+	  --set-string "models.$(LLM_MODEL_KEY).id=$(_model_id)" \
 	  --set models.$(LLM_MODEL_KEY).url=$(_ogx_llm_url) \
-	  $(if $(LLM_API_TOKEN),--set models.$(LLM_MODEL_KEY).apiToken=$(LLM_API_TOKEN))
+	  --set route.enabled=false \
+	  $(if $(_ogx_token_secret),--set extraSecretRefs[0].name=$(_ogx_token_secret) --set models.$(LLM_MODEL_KEY).apiToken='$${env.LLM_API_TOKEN}') \
+	  $(if $(_ogx_token_secret),,$(if $(LLM_API_TOKEN),--set models.$(LLM_MODEL_KEY).apiToken=$(LLM_API_TOKEN)))
 
 deploy-pipelines:
 	S3_HOST_FQDN=aws-compatible-storage.$(S4_NAMESPACE).svc.cluster.local \
@@ -273,11 +330,13 @@ deploy-pipelines:
 	  envsubst < values/dspa/dspa.yaml | oc apply -f - -n $(NAMESPACE)
 
 deploy-backend:
+	@$(_check_local_model)
 	helm upgrade --install backend helm/backend \
 	  -n $(NAMESPACE) \
 	  --set database.existingSecret=$(DB_SECRET) \
 	  --set database.existingSecretKey=DATABASE_URL \
 	  --set ogx.modelId="$(OGX_MODEL_ID)" \
+	  --set route.enabled=false \
 	  $(if $(call img,backend),--set image.repository=$(call img,backend) --set image.tag=$(IMAGE_TAG))
 
 deploy-scoring:
@@ -443,6 +502,8 @@ undeploy-pgvector:
 undeploy-secrets:
 	oc delete secret $(DB_SECRET) dashboard-dspa-secret \
 	  -n $(NAMESPACE) || true
+	# Created by make for a local LLM API key; Secrets passed as LLM_API_TOKEN_SECRET are left alone.
+	oc delete secret llm-api-token -n $(NAMESPACE) --ignore-not-found
 	oc delete serviceaccount my-data-connection-sa \
 	  -n $(NAMESPACE) || true
 

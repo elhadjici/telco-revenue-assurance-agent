@@ -63,7 +63,9 @@ spec:
                   echo "$val"
                 fi
               }
-              for url_data in {{ range $key, $model := $models }}{{- if $model.enabled }}{{ $model.url }}/models#{{ $model.apiToken }} {{ end }}{{ end }}; do
+              # Single quotes stop bash from expanding ${env.VAR} references (or $ in tokens);
+              # resolve_env_var below turns references into real values.
+              for url_data in {{ range $key, $model := $models }}{{- if $model.enabled }}'{{ $model.url }}/models#{{ $model.apiToken }}' {{ end }}{{ end }}; do
                 url_components=(${url_data//#/ })
                 url=${url_components[0]}
                 auth=$(resolve_env_var "${url_components[1]}")

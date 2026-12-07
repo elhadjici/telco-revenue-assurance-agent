@@ -34,6 +34,24 @@ route:
   host: ""
   annotations: {}
 
+# ── OpenShift sign-in (OAuth proxy sidecar) ────────────────────────────────────
+# Puts an oauth-proxy in front of nginx so the UI and /api/ require OpenShift
+# sign-in. Any user who can log in to the cluster is allowed.
+# Requires OpenShift's built-in OAuth server and service serving certificates;
+# set enabled=false on clusters without them (e.g. Kind).
+oauthProxy:
+  enabled: true
+  image: registry.redhat.io/openshift4/ose-oauth-proxy-rhel9:v4.22
+  # Cookie encryption key (16, 24 or 32 chars). Empty = generated once and kept across upgrades.
+  sessionSecret: ""
+  resources:
+    requests:
+      cpu: "10m"
+      memory: "32Mi"
+    limits:
+      cpu: "200m"
+      memory: "128Mi"
+
 # ── Resource limits ─────────────────────────────────────────────────────────────
 resources:
   requests:

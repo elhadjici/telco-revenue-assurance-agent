@@ -18,9 +18,17 @@ spec:
     kind: Service
     name: {{ include "revenue-assurance-dashboard.fullname" . }}
     weight: 100
+  {{- if .Values.oauthProxy.enabled }}
+  port:
+    targetPort: proxy
+  tls:
+    termination: reencrypt
+    insecureEdgeTerminationPolicy: Redirect
+  {{- else }}
   port:
     targetPort: http
   tls:
     termination: edge
     insecureEdgeTerminationPolicy: Redirect
+  {{- end }}
 {{- end }}

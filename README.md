@@ -31,6 +31,7 @@ Detect churn risk, billing fraud, and network QoE issues using a conversational 
 |---|---|
 | Helm charts (`pgvector`, `ogx-ai`, tools, frontend) | Namespace admin |
 | KServe manifests (`deploy/serving/`) | Namespace admin + OpenShift AI project member |
+| OAuth proxy (frontend) | Cluster must have OpenShift's built-in OAuth server and service serving certificates enabled |
 
 ### Prerequisites
 
@@ -58,7 +59,9 @@ The full stack deploys with a single command. Choose the option that matches you
 | `STORAGE_CLASS` | Always | PVC storage class for DSPA and object storage (e.g. `gp3-csi`) |
 | `LLM_URL` | Remote LLM | Base URL of an OpenAI-compatible vLLM endpoint (e.g. `https://my-vllm.apps.cluster/v1`) |
 | `LLM_API_TOKEN` | Remote LLM with auth | Bearer token for the remote endpoint — omit if the endpoint has no auth |
-| `LLM_MODEL_NAME` | Local LLM | HuggingFace model identifier to serve in-cluster (e.g. `meta-llama/Llama-3.1-8B-Instruct`) |
+| `LLM_API_TOKEN_SECRET` | Remote/local LLM with auth (CI) | Name of an existing Kubernetes Secret (key `LLM_API_TOKEN`) — preferred over `LLM_API_TOKEN` in CI; the token is injected as an env var and never appears on the command line or in logs |
+| `LLM_MODEL_NAME` | Local LLM | Model key or HuggingFace name to serve in-cluster. Must match an entry in `deploy/helm/llm-service/values.yaml` (e.g. `meta-llama/Llama-3.1-8B-Instruct`). Run `make deploy-llm-service` without a valid key to see the list of supported models. |
+| `LLM_MODEL_ID` | Local LLM (unlisted models) | HuggingFace repo to override the chart entry's model ID — required only when `LLM_MODEL_NAME` is a key not present in the chart |
 | `HF_TOKEN` | Local LLM | HuggingFace access token — required to pull gated models |
 
 ### Option A — Remote LLM
@@ -73,7 +76,7 @@ make deploy-all \
   LLM_API_TOKEN=<token>
 ```
 
-> `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication.
+> `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication. In CI environments prefer `LLM_API_TOKEN_SECRET=<secret-name>` to keep the token out of command-line logs.
 
 ### Option B — Local LLM (GPU required)
 
@@ -102,7 +105,11 @@ The command runs the following phases in order:
 | `deploy-infra` | Creates namespace → deploys object storage (S4) + PostgreSQL → uploads datasets → deploys and verifies the KFP pipeline server (DSPA) |
 | `run-pipelines` | Submits three KFP training pipelines (churn, fraud, QoE) and waits for all to succeed |
 | `maybe-deploy-llm` | Local LLM only: deploys vLLM via `llm-service` Helm chart and waits for `InferenceService` Ready |
-| `deploy-app` | Deploys model serving (KServe), scoring job, data-fetch, predictor, OGX-AI agent, backend, and frontend |
+| `deploy-app` | Deploys model serving (KServe), scoring job, data-fetch, predictor, OGX-AI agent, and backend (all internal — no routes exposed); then deploys the frontend with an OAuth proxy that requires OpenShift login and acts as the single public entry point |
+
+### Portal authentication
+
+The frontend is protected by an OpenShift OAuth proxy (`ose-oauth-proxy-rhel9:v4.22`). Any user who can log in to the cluster is granted access. The proxy requires OpenShift's built-in OAuth server and service serving certificates.
 
 ### Optional parameters
 

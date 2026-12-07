@@ -14,11 +14,12 @@ Called by:
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from .db import SessionLocal, engine
+from .filters import FilterError, build_where
 from .models import CustomerFetchRequest, FetchResponse, TransactionFetchRequest
 from .queries import fetch_customers, fetch_transactions
 
@@ -52,44 +53,74 @@ async def health():
     return {"status": "ok"}
 
 
+_MAX_PAGE = 100
+# Sorted pages are compact (IDs + aligned values), so a whole region's at-risk list (~150)
+# fits in one call — the agent then does not have to page correctly.
+_MAX_SORTED_PAGE = 200
+
+# sort_by option -> (column, SQL direction), each ordered "worst first". Column names
+# are interpolated into SQL, so only these allowlisted entries may be used.
+_SORTS = {
+    "churn_probability": ("churn_probability", "DESC"),
+    "late_fee": ("late_fee", "DESC"),
+    "satisfaction_score": ("satisfaction_score", "ASC"),
+    "predicted_qoe_score": ("predicted_qoe_score", "ASC"),
+}
+
+
 @app.get("/customers/sample")
 async def sample_customers(
-    limit: int = 20,
+    limit: int = 50,
+    offset: int = 0,
     has_churned: bool | None = None,
     region_id: int | None = None,
     has_fraud: bool | None = None,
+    filters: list[str] | None = Query(default=None),
+    sort_by: str | None = None,
 ):
-    """Return a sample of real customer IDs from the database."""
+    """Return one page of matching customer IDs plus the total match count.
+
+    Ordered by customer ID, or "worst first" by sort_by; when sorted, 'values' holds each
+    customer's sort value, aligned with 'customer_ids', and pages hold at most 200 rows.
+    """
+    limit = max(1, min(limit, _MAX_SORTED_PAGE if sort_by else _MAX_PAGE))
+    offset = max(0, offset)
+    if sort_by is not None and sort_by not in _SORTS:
+        raise HTTPException(status_code=422, detail=f"sort_by must be one of: {', '.join(_SORTS)}")
+    try:
+        join, where, params = build_where(
+            {"has_churned": has_churned, "region_id": region_id, "has_fraud": has_fraud}, filters
+        )
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     try:
         async with SessionLocal() as session:
-            filters = []
-            params: dict = {"limit": min(limit, 20)}
-            if has_churned is not None:
-                filters.append("c.has_churned = :churned")
-                params["churned"] = has_churned
-            if region_id is not None:
-                filters.append("c.region_id = :region_id")
-                params["region_id"] = region_id
-            if has_fraud is not None:
-                # Join on the latest scored transaction per customer
-                join = (
-                    "JOIN ("
-                    "  SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud"
-                    "  FROM transactions WHERE predicted_fraud IS NOT NULL"
-                    "  ORDER BY customer_id, transaction_id DESC"
-                    ") t ON t.customer_id = c.customer_id"
-                )
-                filters.append("t.predicted_fraud = :has_fraud")
-                params["has_fraud"] = has_fraud
+            total = (await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {join} {where}"), params
+            )).scalar() or 0
+            if sort_by:
+                column, direction = _SORTS[sort_by]
+                select = f"c.customer_id, c.{column}"
+                order = f"c.{column} {direction} NULLS LAST, c.customer_id"
             else:
-                join = ""
-            where = f"WHERE {' AND '.join(filters)}" if filters else ""
-            result = await session.execute(
-                text(f"SELECT c.customer_id FROM customers c {join} {where} ORDER BY RANDOM() LIMIT :limit"),
-                params,
-            )
-            ids = [row[0] for row in result]
-        return {"customer_ids": ids, "count": len(ids)}
+                select, order = "c.customer_id", "c.customer_id"
+            rows = (await session.execute(
+                text(f"SELECT {select} FROM customers c {join} {where} "
+                     f"ORDER BY {order} LIMIT :limit OFFSET :offset"),
+                {**params, "limit": limit, "offset": offset},
+            )).all()
+        ids = [row[0] for row in rows]
+        response = {
+            "customer_ids": ids,
+            "count": len(ids),
+            "total": int(total),
+            "offset": offset,
+            "has_more": offset + len(ids) < total,
+        }
+        if sort_by:
+            response["sort_by"] = sort_by
+            response["values"] = [None if row[1] is None else round(float(row[1]), 3) for row in rows]
+        return response
     except SQLAlchemyError:
         log.exception("Database error in /customers/sample")
         raise HTTPException(status_code=500, detail="Database error")
@@ -100,48 +131,36 @@ async def count_customers(
     region_id: int | None = None,
     has_fraud: bool | None = None,
     predicted_churn: bool | None = None,
+    has_churned: bool | None = None,
+    filters: list[str] | None = Query(default=None),
 ):
-    """Return a precise count of customers matching the given filters.
-
-    Use this for cross-metric statistics (e.g. fraud-flagged customers who are
-    also predicted to churn) without being limited by the sample cap.
-    """
+    """Return a precise count of customers matching all given filters."""
+    named = {
+        "region_id": region_id,
+        "has_fraud": has_fraud,
+        "predicted_churn": predicted_churn,
+        "has_churned": has_churned,
+    }
+    try:
+        join, where, params = build_where(named, filters)
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     try:
         async with SessionLocal() as session:
-            filters = []
-            params: dict = {}
-            if region_id is not None:
-                filters.append("c.region_id = :region_id")
-                params["region_id"] = region_id
-            if predicted_churn is not None:
-                filters.append("c.predicted_churn = :predicted_churn")
-                params["predicted_churn"] = predicted_churn
-            if has_fraud is not None:
-                join = (
-                    "JOIN ("
-                    "  SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud"
-                    "  FROM transactions WHERE predicted_fraud IS NOT NULL"
-                    "  ORDER BY customer_id, transaction_id DESC"
-                    ") t ON t.customer_id = c.customer_id"
-                )
-                filters.append("t.predicted_fraud = :has_fraud")
-                params["has_fraud"] = has_fraud
-            else:
-                join = ""
-            where = f"WHERE {' AND '.join(filters)}" if filters else ""
-            result = await session.execute(
-                text(f"SELECT COUNT(*) FROM customers c {join} {where}"),
-                params,
-            )
-            count = result.scalar()
+            count = (await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {join} {where}"), params
+            )).scalar()
         return {"count": int(count or 0), "filters": {
-            "region_id": region_id,
-            "has_fraud": has_fraud,
-            "predicted_churn": predicted_churn,
+            **{k: v for k, v in named.items() if v is not None},
+            **({"filters": filters} if filters else {}),
         }}
     except SQLAlchemyError:
         log.exception("Database error in /customers/count")
         raise HTTPException(status_code=500, detail="Database error")
+
+
+def _named_exprs(named: dict) -> list[str]:
+    return [f"{k}={v}" for k, v in named.items() if v is not None]
 
 
 @app.get("/customers/cross-count")
@@ -151,45 +170,37 @@ async def cross_count_customers(
     cross_has_fraud: bool | None = None,
     cross_predicted_churn: bool | None = None,
     region_id: int | None = None,
+    base_filters: list[str] | None = Query(default=None),
+    cross_filters: list[str] | None = Query(default=None),
 ):
     """Return base count + overlap count + overlap % in one call.
 
-    Example: base_has_fraud=true, cross_predicted_churn=true
-      → {"base_count": 11, "overlap_count": 0, "overlap_pct": 0.0,
-         "label": "fraud-flagged customers who are also predicted to churn"}
+    Base = base_* flags + base_filters (+ region_id).
+    Overlap = base AND cross_* flags AND cross_filters.
+    Example: base_filters=payment_status=Unpaid, cross_predicted_churn=true
     """
-    async def _count(filters: dict) -> int:
-        f, p = [], {}
-        if region_id is not None:
-            f.append("c.region_id = :region_id"); p["region_id"] = region_id
-        if filters.get("predicted_churn") is not None:
-            f.append("c.predicted_churn = :pc"); p["pc"] = filters["predicted_churn"]
-        if filters.get("has_fraud") is not None:
-            join = (
-                "JOIN (SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud "
-                "FROM transactions WHERE predicted_fraud IS NOT NULL "
-                "ORDER BY customer_id, transaction_id DESC) t ON t.customer_id = c.customer_id"
-            )
-            f.append("t.predicted_fraud = :hf"); p["hf"] = filters["has_fraud"]
-        else:
-            join = ""
-        where = f"WHERE {' AND '.join(f)}" if f else ""
-        async with SessionLocal() as session:
-            r = await session.execute(
-                text(f"SELECT COUNT(*) FROM customers c {join} {where}"), p
-            )
-            return int(r.scalar() or 0)
+    region = _named_exprs({"region_id": region_id})
+    base_exprs = region + _named_exprs(
+        {"has_fraud": base_has_fraud, "predicted_churn": base_predicted_churn}
+    ) + list(base_filters or [])
+    cross_exprs = _named_exprs(
+        {"has_fraud": cross_has_fraud, "predicted_churn": cross_predicted_churn}
+    ) + list(cross_filters or [])
 
     try:
-        base_filters = {k: v for k, v in {"has_fraud": base_has_fraud, "predicted_churn": base_predicted_churn}.items() if v is not None}
-        overlap_filters = {**base_filters}
-        if cross_has_fraud is not None:
-            overlap_filters["has_fraud"] = cross_has_fraud
-        if cross_predicted_churn is not None:
-            overlap_filters["predicted_churn"] = cross_predicted_churn
+        base_join, base_where, base_params = build_where({}, base_exprs)
+        ov_join, ov_where, ov_params = build_where({}, base_exprs + cross_exprs)
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
-        base = await _count(base_filters)
-        overlap = await _count(overlap_filters)
+    try:
+        async with SessionLocal() as session:
+            base = int((await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {base_join} {base_where}"), base_params
+            )).scalar() or 0)
+            overlap = int((await session.execute(
+                text(f"SELECT COUNT(*) FROM customers c {ov_join} {ov_where}"), ov_params
+            )).scalar() or 0)
         pct = round(overlap / base * 100, 1) if base > 0 else 0.0
 
         parts = []
@@ -197,16 +208,25 @@ async def cross_count_customers(
             parts.append("fraud-flagged" if base_has_fraud else "clean")
         if base_predicted_churn is not None:
             parts.append("predicted-churn" if base_predicted_churn else "predicted-stable")
-        base_label = " + ".join(parts) + " customers"
+        if base_filters:
+            parts.append(f"({', '.join(base_filters)})")
+        base_label = " + ".join(parts) + " customers" if parts else "customers"
         cross_parts = []
         if cross_has_fraud is not None:
             cross_parts.append("fraud-flagged" if cross_has_fraud else "clean")
         if cross_predicted_churn is not None:
             cross_parts.append("predicted to churn" if cross_predicted_churn else "predicted to stay")
-        cross_label = " and ".join(cross_parts)
+        if cross_filters:
+            cross_parts.append(f"matching {', '.join(cross_filters)}")
+        cross_label = " and ".join(cross_parts) or "in the overlap"
+
+        # The fraud-vs-churn business conclusions only make sense for that pairing.
+        fraud_churn_only = not base_filters and not cross_filters
 
         if base == 0:
             interpretation = "No customers matched the base filter — cannot determine overlap."
+        elif not fraud_churn_only:
+            interpretation = f"{overlap} of {base} {base_label} are also {cross_label} ({pct}%)."
         elif pct >= 50:
             interpretation = (
                 f"{overlap} of {base} {base_label} are also {cross_label} ({pct}%). "
@@ -244,12 +264,27 @@ async def get_customers(req: CustomerFetchRequest):
         raise HTTPException(status_code=500, detail="Database error")
 
 
-@app.get("/customers/grouped")
-async def customers_grouped():
-    """Return per-region aggregated stats for agent investigation."""
-    try:
-        async with SessionLocal() as session:
-            result = await session.execute(text("""
+def _overall(groups: list[dict]) -> dict:
+    """Network-wide totals over all regions, using the same definitions as each group."""
+    customers = sum(int(g["customer_count"]) for g in groups)
+    if not customers:
+        return {}
+    churn = sum(int(g["churn_count"] or 0) for g in groups)
+    fraud = sum(int(g["fraud_count"] or 0) for g in groups)
+    weighted = lambda key: sum(float(g[key] or 0) * int(g["customer_count"]) for g in groups) / customers
+    return {
+        "customer_count": customers,
+        "churn_count": churn,
+        "churn_rate": round(churn / customers, 4),
+        "fraud_count": fraud,
+        "fraud_rate": round(fraud / customers, 4),
+        "avg_qoe_score": round(weighted("avg_qoe_score"), 1),
+        "avg_bill_amount": round(weighted("avg_bill_amount"), 2),
+        "revenue_at_risk": round(sum(float(g["revenue_at_risk"] or 0) for g in groups), 2),
+    }
+
+
+_REGION_GROUPS_SQL = text("""
                 SELECT
                     c.region_id,
                     COUNT(*)                                                                        AS customer_count,
@@ -257,7 +292,7 @@ async def customers_grouped():
                     ROUND(AVG(CASE WHEN c.predicted_churn THEN 1.0 ELSE 0.0 END)::numeric, 4)      AS churn_rate,
                     ROUND(AVG(c.predicted_qoe_score)::numeric, 1)                                  AS avg_qoe_score,
                     ROUND(AVG(c.avg_bill_amount)::numeric, 2)                                      AS avg_bill_amount,
-                    ROUND(SUM(CASE WHEN COALESCE(c.predicted_churn, false)
+                    ROUND(SUM(CASE WHEN NOT c.has_churned AND COALESCE(c.predicted_churn, false)
                               THEN c.avg_bill_amount ELSE 0 END)::numeric, 2)                      AS revenue_at_risk,
                     MODE() WITHIN GROUP (ORDER BY c.season)                                         AS season,
                     COALESCE(COUNT(t.customer_id), 0)                                               AS transaction_count,
@@ -278,9 +313,20 @@ async def customers_grouped():
                 WHERE c.predicted_churn IS NOT NULL AND c.predicted_qoe_score IS NOT NULL
                 GROUP BY c.region_id
                 ORDER BY churn_rate DESC
-            """))
-            rows = result.mappings().all()
-        groups = [dict(row) for row in rows]
+""")
+
+
+async def _region_groups(session) -> list[dict]:
+    """Per-region stats from the stored predictions (shared by query_db and investigate_churn)."""
+    return [dict(row) for row in (await session.execute(_REGION_GROUPS_SQL)).mappings().all()]
+
+
+@app.get("/customers/grouped")
+async def customers_grouped():
+    """Return per-region aggregated stats for agent investigation."""
+    try:
+        async with SessionLocal() as session:
+            groups = await _region_groups(session)
 
         def _summary(r: dict, keys: list) -> dict:
             return {k: r[k] for k in keys}
@@ -298,6 +344,7 @@ async def customers_grouped():
 
         return {
             "group_by": "region_id",
+            "overall": _overall(groups),
             "groups": groups,
             "count": len(groups),
             "worst_churn_region": _summary(worst_churn, _churn_keys) if worst_churn else None,
@@ -310,6 +357,356 @@ async def customers_grouped():
     except SQLAlchemyError:
         log.exception("Database error in /customers/grouped")
         raise HTTPException(status_code=500, detail="Database error")
+
+
+# Same mapping as the frontend and the agent prompt.
+_REGION_NAMES = {0: "North", 1: "East", 2: "South", 3: "West"}
+
+# Active (not yet departed) customers in one region that the stored churn prediction flags.
+_AT_RISK_FILTER = "region_id = :r AND NOT has_churned AND predicted_churn"
+
+_AT_RISK_TOTALS_SQL = text(f"""
+    SELECT COUNT(*) AS customers,
+           ROUND(COALESCE(SUM(avg_bill_amount), 0)::numeric, 2) AS revenue_at_risk
+    FROM customers WHERE {_AT_RISK_FILTER}
+""")
+
+_TOP_AT_RISK_SQL = text(f"""
+    SELECT customer_id,
+           ROUND(churn_probability::numeric, 3)   AS churn_probability,
+           ROUND(avg_bill_amount::numeric, 2)     AS avg_bill_amount,
+           ROUND(predicted_qoe_score::numeric, 1) AS qoe_score,
+           satisfaction_score,
+           payment_status
+    FROM customers WHERE {_AT_RISK_FILTER}
+    ORDER BY churn_probability DESC NULLS LAST, customer_id
+    LIMIT 10
+""")
+
+# At-risk vs stable active customers in the region, to show what sets the at-risk group apart.
+_COMPARISON_SQL = text("""
+    SELECT predicted_churn                                                                  AS at_risk,
+           COUNT(*)                                                                         AS customers,
+           ROUND(AVG(predicted_qoe_score)::numeric, 1)                                      AS avg_qoe_score,
+           ROUND(AVG(satisfaction_score)::numeric, 2)                                       AS avg_satisfaction,
+           ROUND(AVG(support_interaction_count)::numeric, 2)                                AS avg_support_contacts,
+           ROUND(AVG(late_fee)::numeric, 2)                                                 AS avg_late_fee,
+           ROUND((100.0 * AVG(CASE WHEN payment_status = 'Unpaid' THEN 1 ELSE 0 END))::numeric, 1) AS pct_unpaid,
+           ROUND((100.0 * AVG(CASE WHEN escalation_flag THEN 1 ELSE 0 END))::numeric, 1)    AS pct_escalated
+    FROM customers
+    WHERE region_id = :r AND NOT has_churned AND predicted_churn IS NOT NULL
+    GROUP BY predicted_churn
+""")
+
+
+# Groups within the region's at-risk customers (they can overlap), each with a fixed,
+# region-level next step. Satisfaction is on a 1-5 scale.
+_SEGMENTS = [
+    ("low_satisfaction", "satisfaction_score <= 2", "have low satisfaction (2 or less out of 5)",
+     "retention outreach and satisfaction follow-up"),
+    ("unpaid_bills", "payment_status = 'Unpaid'", "have unpaid bills", "billing review for disputes or affordability"),
+    ("escalated_cases", "escalation_flag", "have escalated support cases", "review of open escalations"),
+    ("poor_qoe", "predicted_qoe_score < 65", "have poor QoE (below 65)", "network check for these customers"),
+]
+_SEGMENTS_SQL = text(
+    "SELECT " + ", ".join(
+        f"COUNT(*) FILTER (WHERE {cond}) AS {key}, "
+        f"COALESCE(SUM(avg_bill_amount) FILTER (WHERE {cond}), 0) AS {key}_revenue"
+        for key, cond, _, _ in _SEGMENTS)
+    + f" FROM customers WHERE {_AT_RISK_FILTER}"
+)
+
+# At-risk customers whose latest scored transaction is fraud-flagged (the exact overlap).
+_FRAUD_OVERLAP_SQL = text("""
+    SELECT COUNT(*) AS customers, COALESCE(SUM(c.avg_bill_amount), 0) AS revenue
+    FROM customers c
+    JOIN (SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud FROM transactions
+          WHERE predicted_fraud IS NOT NULL ORDER BY customer_id, transaction_id DESC) t
+      ON t.customer_id = c.customer_id
+    WHERE c.region_id = :r AND NOT c.has_churned AND c.predicted_churn AND t.predicted_fraud
+""")
+
+# Share of the region's revenue at risk held by its 10 largest-bill at-risk customers.
+_TOP10_REVENUE_SQL = text(f"""
+    SELECT COALESCE(SUM(avg_bill_amount), 0) FROM (
+        SELECT avg_bill_amount FROM customers WHERE {_AT_RISK_FILTER}
+        ORDER BY avg_bill_amount DESC NULLS LAST LIMIT 10) top10
+""")
+
+_RANKINGS = {"churn_rate", "revenue_at_risk"}
+
+_MAX_FACTORS = 3
+_POOR_QOE = 70
+
+# (label, metric, direction, unit format, minimum gap to count). direction=+1 means
+# "higher in the at-risk group is worse". Gaps are scored relative to the minimum so
+# different units can be ranked against each other.
+_FACTOR_RULES = [
+    ("low customer satisfaction", "avg_satisfaction", -1, "{:.2f}", 0.5),
+    ("unpaid bills", "pct_unpaid", +1, "{:.1f}%", 10.0),
+    ("frequent support contacts", "avg_support_contacts", +1, "{:.1f}", 1.0),
+    ("escalated support cases", "pct_escalated", +1, "{:.1f}%", 10.0),
+    ("poor network quality (QoE)", "avg_qoe_score", -1, "{:.1f}", 5.0),
+]
+
+
+def _distinguishing_factors(at_risk: dict, stable: dict) -> list[str]:
+    """Factors where at-risk customers differ most from stable ones in the same region.
+
+    These describe association, not cause: most of them are inputs to the churn model,
+    which defines who is "at risk". Each rule counts only past a fixed minimum gap; the
+    strongest (gap / minimum) come first and at most _MAX_FACTORS are kept. Labels include
+    both values so they can be quoted as-is.
+    """
+    if not at_risk or not stable:
+        return []
+    f = lambda d, k: float(d.get(k) or 0)
+    scored = []
+    for label, key, direction, fmt, minimum in _FACTOR_RULES:
+        gap = (f(at_risk, key) - f(stable, key)) * direction
+        if gap >= minimum:
+            values = f"{fmt.format(f(at_risk, key))} vs {fmt.format(f(stable, key))}"
+            scored.append((gap / minimum, f"{label} ({values})"))
+    return [label for _, label in sorted(scored, reverse=True)[:_MAX_FACTORS]]
+
+
+@app.get("/customers/investigate-churn")
+async def investigate_churn(region_id: int | None = None, rank_by: str = "churn_rate"):
+    """One-call churn investigation for a region.
+
+    Default region: the worst by rank_by — 'churn_rate' (default) or 'revenue_at_risk'.
+    Uses only stored predictions: region vs network figures, active customers at risk
+    (count, revenue, top 10 by churn probability, segments with their revenue, fraud overlap,
+    revenue concentration) and what sets them apart from stable customers.
+    """
+    if rank_by not in _RANKINGS:
+        raise HTTPException(status_code=422, detail=f"rank_by must be one of: {', '.join(sorted(_RANKINGS))}")
+    try:
+        async with SessionLocal() as session:
+            groups = await _region_groups(session)
+            if not groups:
+                raise HTTPException(status_code=404, detail="No scored customers found")
+            if region_id is None:
+                region = max(groups, key=lambda g: float(g[rank_by] or 0))
+            else:
+                region = next((g for g in groups if g["region_id"] == region_id), None)
+                if region is None:
+                    valid = ", ".join(f"{k}={v}" for k, v in _REGION_NAMES.items())
+                    raise HTTPException(status_code=404, detail=f"Unknown region_id {region_id}; valid: {valid}")
+            params = {"r": region["region_id"]}
+            totals = (await session.execute(_AT_RISK_TOTALS_SQL, params)).mappings().one()
+            segment_counts = (await session.execute(_SEGMENTS_SQL, params)).mappings().one()
+            fraud_overlap = (await session.execute(_FRAUD_OVERLAP_SQL, params)).mappings().one()
+            top10_revenue = float((await session.execute(_TOP10_REVENUE_SQL, params)).scalar() or 0)
+            top = [dict(r) for r in (await session.execute(_TOP_AT_RISK_SQL, params)).mappings().all()]
+            by_group = {bool(r["at_risk"]): dict(r) for r in (await session.execute(_COMPARISON_SQL, params)).mappings().all()}
+    except SQLAlchemyError:
+        log.exception("Database error in /customers/investigate-churn")
+        raise HTTPException(status_code=500, detail="Database error")
+
+    overall = _overall(groups)
+    at_risk_profile, stable_profile = by_group.get(True, {}), by_group.get(False, {})
+    factors = _distinguishing_factors(at_risk_profile, stable_profile)
+    name = _REGION_NAMES.get(region["region_id"], f"region {region['region_id']}")
+    f = lambda d, k: float(d.get(k) or 0)
+    # Region-wide network quality is context for the whole region, not a difference between
+    # its at-risk and stable customers, so it is reported separately from the factors.
+    poor_regional_qoe = f(region, "avg_qoe_score") < _POOR_QOE
+
+    at_risk_total = int(totals["customers"])
+    revenue_at_risk = float(totals["revenue_at_risk"])
+    total_revenue_at_risk = float(overall.get("revenue_at_risk", 0) or 0)
+    ranking = [
+        {"region": _REGION_NAMES.get(g["region_id"], f"region {g['region_id']}"),
+         "revenue_at_risk": round(float(g["revenue_at_risk"] or 0), 2),
+         "share": round(float(g["revenue_at_risk"] or 0) / total_revenue_at_risk, 3) if total_revenue_at_risk else 0.0}
+        for g in sorted(groups, key=lambda g: -float(g["revenue_at_risk"] or 0))
+    ]
+
+    summary = ""
+    if rank_by == "revenue_at_risk":
+        others = ", ".join(f"{r['region']} ${r['revenue_at_risk']:,.2f} ({r['share']:.0%})" for r in ranking[1:3])
+        summary = (f"Revenue at risk: ${total_revenue_at_risk:,.2f}/month in total. {ranking[0]['region']} has the "
+                   f"most, ${ranking[0]['revenue_at_risk']:,.2f} ({ranking[0]['share']:.0%})"
+                   + (f", followed by {others}. " if others else ". "))
+    summary += (
+        f"{name}: churn rate {f(region, 'churn_rate'):.1%} vs {overall.get('churn_rate', 0):.1%} overall; "
+        f"average QoE {f(region, 'avg_qoe_score'):.1f} vs {overall.get('avg_qoe_score', 0):.1f} overall. "
+        f"{at_risk_total} active customers are predicted to churn, "
+        f"${revenue_at_risk:,.2f} of monthly revenue at risk."
+    )
+    if factors:
+        summary += (f" Compared with stable customers in {name}, at-risk customers show: {'; '.join(factors)}."
+                    " These are factors the churn model weighs; they show association with churn risk, not proven cause.")
+    else:
+        summary += f" At-risk and stable customers in {name} look alike; no single factor sets them apart."
+    if poor_regional_qoe:
+        summary += (f" Network quality across {name} is poor (QoE {f(region, 'avg_qoe_score'):.1f}, "
+                    f"below {_POOR_QOE}), which affects all its customers.")
+
+    sort_key = "revenue" if rank_by == "revenue_at_risk" else "customers"
+    segments = sorted(
+        ({"segment": key, "customers": int(segment_counts[key]),
+          "revenue": round(float(segment_counts[f"{key}_revenue"]), 2),
+          "share": round(int(segment_counts[key]) / at_risk_total, 3) if at_risk_total else 0.0,
+          "description": desc, "next_step": step}
+         for key, _, desc, step in _SEGMENTS if int(segment_counts[key])),
+        key=lambda s: -s[sort_key],
+    )
+    actions = [f"{s['customers']} {s['description']} (${s['revenue']:,.2f}/month): {s['next_step']}" for s in segments]
+    if poor_regional_qoe:
+        actions.append(f"investigate network quality across {name}")
+    if actions:
+        summary += f" Where to act (groups can overlap): {'; '.join(actions)}."
+
+    overlap = {"customers": int(fraud_overlap["customers"]), "revenue": round(float(fraud_overlap["revenue"]), 2)}
+    concentration = round(top10_revenue / revenue_at_risk, 3) if revenue_at_risk else 0.0
+    if rank_by == "revenue_at_risk":
+        summary += (f" {overlap['customers']} of the {at_risk_total} at-risk customers are also fraud-flagged "
+                    f"(${overlap['revenue']:,.2f}/month). The 10 largest at-risk accounts hold {concentration:.0%} "
+                    f"of {name}'s revenue at risk.")
+
+    return {
+        "region": {"name": name, **region},
+        "overall": overall,
+        "ranked_by": rank_by,
+        "revenue_ranking": ranking,
+        "at_risk": {
+            "customers": at_risk_total,
+            "revenue_at_risk": revenue_at_risk,
+            "top_by_churn_probability": top,
+            "segments": segments,
+            "fraud_overlap": overlap,
+            "top10_accounts_revenue_share": concentration,
+        },
+        "comparison": {"at_risk": at_risk_profile, "stable": stable_profile,
+                       "distinguishing_factors": factors, "poor_regional_qoe": poor_regional_qoe},
+        "summary": summary,
+    }
+
+
+# ── Customer diagnosis ────────────────────────────────────────────────────────
+# (area, column, label, direction, format, minimum gap). direction=+1: higher than the
+# benchmark is worse; -1: lower is worse; 0: shown for context only, never ranked.
+_CMP_METRICS = [
+    ("billing", "avg_bill_amount", "average bill", 0, "${:.2f}", None),
+    ("billing", "total_bill_amount", "current bill", 0, "${:.2f}", None),
+    ("billing", "late_fee", "late fee", +1, "${:.2f}", 5.0),
+    ("billing", "discounts_applied", "discounts", 0, "${:.2f}", None),
+    ("qoe", "predicted_qoe_score", "QoE score", -1, "{:.1f}", 5.0),
+    ("qoe", "qoe_download_mbps", "download speed", -1, "{:.0f} Mbps", 15.0),
+    ("qoe", "qoe_upload_mbps", "upload speed", 0, "{:.1f} Mbps", None),
+    ("qoe", "qoe_latency_ms", "latency", +1, "{:.0f} ms", 10.0),
+    ("qoe", "signal_loss_db", "signal loss", 0, "{:.2f} dB", None),
+    ("support", "satisfaction_score", "satisfaction (1-5)", -1, "{:.1f}", 1.0),
+    ("support", "support_interaction_count", "support contacts", +1, "{:.1f}", 1.5),
+    ("support", "resolution_time_minutes", "resolution time", +1, "{:.0f} min", 20.0),
+]
+_AREA_NAMES = {"billing": "billing", "qoe": "network quality (QoE)", "support": "support"}
+
+_CUSTOMER_CMP_SQL = text(f"""
+    SELECT c.customer_id, c.region_id, c.has_churned, c.predicted_churn, c.churn_probability,
+           c.payment_status, c.escalation_flag, c.primary_issue_type,
+           {", ".join(f"c.{col}" for _, col, *_ in _CMP_METRICS)},
+           t.predicted_fraud
+    FROM customers c
+    LEFT JOIN (SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud FROM transactions
+               WHERE predicted_fraud IS NOT NULL ORDER BY customer_id, transaction_id DESC) t
+           ON t.customer_id = c.customer_id
+    WHERE c.customer_id = :cid
+""")
+
+# Benchmarks over active customers: "stable" = same region, not predicted to churn.
+_STABLE = "region_id = :r AND NOT predicted_churn"
+_BENCHMARK_SQL = text(
+    "SELECT "
+    + ", ".join(f"AVG({col}) FILTER (WHERE {_STABLE}) AS stable_{col}, AVG({col}) AS network_{col}"
+                for _, col, *_ in _CMP_METRICS)
+    + f", 100.0 * AVG((payment_status = 'Unpaid')::int) FILTER (WHERE {_STABLE}) AS stable_pct_unpaid"
+    + ", 100.0 * AVG((payment_status = 'Unpaid')::int) AS network_pct_unpaid"
+    + f", 100.0 * AVG(escalation_flag::int) FILTER (WHERE {_STABLE}) AS stable_pct_escalated"
+    + ", 100.0 * AVG(escalation_flag::int) AS network_pct_escalated"
+    + " FROM customers WHERE NOT has_churned AND predicted_churn IS NOT NULL"
+)
+
+
+def _num(value) -> float | None:
+    return None if value is None else round(float(value), 2)
+
+
+@app.get("/customers/{customer_id}/compare")
+async def compare_customer(customer_id: str):
+    """One customer's billing, QoE and support values next to stable customers in the same
+    region and the network average, with the biggest gaps ranked first (stored data only)."""
+    try:
+        async with SessionLocal() as session:
+            cust = (await session.execute(_CUSTOMER_CMP_SQL, {"cid": customer_id})).mappings().first()
+            if cust is None:
+                raise HTTPException(status_code=404, detail=f"Unknown customer {customer_id}")
+            bench = (await session.execute(_BENCHMARK_SQL, {"r": cust["region_id"]})).mappings().one()
+    except SQLAlchemyError:
+        log.exception("Database error in /customers/{id}/compare")
+        raise HTTPException(status_code=500, detail="Database error")
+
+    region = _REGION_NAMES.get(cust["region_id"], f"region {cust['region_id']}")
+    areas: dict[str, list[dict]] = {"billing": [], "qoe": [], "support": []}
+    scored: list[tuple[float, str, str]] = []   # (score, area, label)
+
+    for area, col, label, direction, fmt, minimum in _CMP_METRICS:
+        value, stable = cust[col], bench[f"stable_{col}"]
+        areas[area].append({"metric": col, "label": label, "customer": _num(value),
+                            "stable_avg": _num(stable), "network_avg": _num(bench[f"network_{col}"])})
+        if direction and minimum and value is not None and stable is not None:
+            gap = (float(value) - float(stable)) * direction
+            if gap >= minimum:
+                scored.append((gap / minimum, area,
+                               f"{label} {fmt.format(float(value))} vs {fmt.format(float(stable))}"))
+
+    stable_unpaid, stable_esc = float(bench["stable_pct_unpaid"] or 0), float(bench["stable_pct_escalated"] or 0)
+    areas["billing"].append({"metric": "payment_status", "label": "payment status", "customer": cust["payment_status"],
+                             "stable_pct_unpaid": round(stable_unpaid, 1),
+                             "network_pct_unpaid": round(float(bench["network_pct_unpaid"] or 0), 1)})
+    if cust["payment_status"] == "Unpaid":
+        scored.append((3.0, "billing", f"unpaid bill (only {stable_unpaid:.0f}% of stable customers are unpaid)"))
+    elif cust["payment_status"] == "Partial":
+        scored.append((1.5, "billing", "partially paid bill"))
+    areas["support"].append({"metric": "escalation_flag", "label": "escalated case", "customer": bool(cust["escalation_flag"]),
+                             "stable_pct_escalated": round(stable_esc, 1),
+                             "network_pct_escalated": round(float(bench["network_pct_escalated"] or 0), 1)})
+    if cust["escalation_flag"]:
+        scored.append((2.0, "support", f"escalated support case (only {stable_esc:.0f}% of stable customers)"))
+
+    top = sorted(scored, key=lambda s: -s[0])[:_MAX_FACTORS]
+    stands_out = [label for _, _, label in top]
+    flagged_areas = {area for _, area, _ in top}
+    in_line = [_AREA_NAMES[a] for a in _AREA_NAMES if a not in {area for _, area, _ in scored}]
+
+    prob = cust["churn_probability"]
+    status = "already left" if cust["has_churned"] else (
+        "predicted to churn" if cust["predicted_churn"] else "predicted to stay")
+    summary = f"{customer_id} ({region}, {status}"
+    summary += f", churn probability {float(prob):.1%})" if prob is not None else ")"
+    summary += (f": compared with stable {region} customers, stands out on {'; '.join(stands_out)}." if stands_out
+                else f": no clear differences from stable {region} customers.")
+    if in_line:
+        summary += f" In line with them on {', '.join(in_line)}."
+    if cust["predicted_fraud"]:
+        summary += " The fraud model flags this customer's latest transaction."
+    if stands_out:
+        summary += " These are associations to check, not proven causes."
+
+    return {
+        "customer": {
+            "customer_id": customer_id, "region": region, "has_churned": cust["has_churned"],
+            "predicted_churn": cust["predicted_churn"], "churn_probability": _num(prob),
+            "has_fraud": bool(cust["predicted_fraud"]), "primary_issue_type": cust["primary_issue_type"],
+        },
+        "benchmark": f"stable (not at-risk) active customers in {region}; network = all active customers",
+        "areas": areas,
+        "stands_out": stands_out,
+        "stands_out_areas": sorted(flagged_areas),
+        "summary": summary,
+    }
 
 
 @app.post("/transactions", response_model=FetchResponse)

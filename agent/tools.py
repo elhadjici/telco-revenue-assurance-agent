@@ -8,6 +8,7 @@ instead of receiving an unhandled exception.
 from __future__ import annotations
 
 import os
+from urllib.parse import quote
 
 import httpx
 
@@ -33,20 +34,34 @@ def _post(url: str, payload: dict) -> dict | list:
         return {"error": str(exc)}
 
 
+def _as_filter_list(filters: list[str] | str | None) -> list[str] | None:
+    # The LLM sometimes sends a single filter as a bare string instead of a list.
+    if isinstance(filters, str):
+        return [filters]
+    return filters or None
+
+
 def list_customers(
-    limit: int = 20,
+    limit: int = 50,
+    offset: int = 0,
     has_churned: bool | None = None,
     region_id: int | None = None,
     has_fraud: bool | None = None,
+    filters: list[str] | str | None = None,
+    sort_by: str | None = None,
 ) -> dict:
-    """List real customer IDs from the database, with optional filters."""
-    params: dict = {"limit": limit}
+    """List one page of real customer IDs matching the filters, with total and has_more."""
+    params: dict = {"limit": limit, "offset": offset}
+    if sort_by:
+        params["sort_by"] = sort_by
     if has_churned is not None:
         params["has_churned"] = has_churned
     if region_id is not None:
         params["region_id"] = region_id
     if has_fraud is not None:
         params["has_fraud"] = has_fraud
+    if filters := _as_filter_list(filters):
+        params["filters"] = filters
     try:
         r = httpx.get(f"{_DATA_FETCH_URL}/customers/sample", params=params, timeout=_TIMEOUT)
         r.raise_for_status()
@@ -63,9 +78,15 @@ def cross_metric_count(
     cross_has_fraud: bool | None = None,
     cross_predicted_churn: bool | None = None,
     region_id: int | None = None,
+    base_filters: list[str] | str | None = None,
+    cross_filters: list[str] | str | None = None,
 ) -> dict:
     """Return base count + overlap count + pre-computed overlap % in one call."""
     params: dict = {}
+    if base_filters := _as_filter_list(base_filters):
+        params["base_filters"] = base_filters
+    if cross_filters := _as_filter_list(cross_filters):
+        params["cross_filters"] = cross_filters
     if base_has_fraud is not None:
         params["base_has_fraud"] = base_has_fraud
     if base_predicted_churn is not None:
@@ -90,6 +111,8 @@ def count_customers(
     region_id: int | None = None,
     has_fraud: bool | None = None,
     predicted_churn: bool | None = None,
+    has_churned: bool | None = None,
+    filters: list[str] | str | None = None,
 ) -> dict:
     """Return a precise count of customers matching the given filters."""
     params: dict = {}
@@ -99,6 +122,10 @@ def count_customers(
         params["has_fraud"] = has_fraud
     if predicted_churn is not None:
         params["predicted_churn"] = predicted_churn
+    if has_churned is not None:
+        params["has_churned"] = has_churned
+    if filters := _as_filter_list(filters):
+        params["filters"] = filters
     try:
         r = httpx.get(f"{_DATA_FETCH_URL}/customers/count", params=params, timeout=_TIMEOUT)
         r.raise_for_status()
@@ -160,6 +187,36 @@ def predict_qoe(customer_ids: list[str]) -> dict | list:
         except Exception:
             pass  # enrichment is best-effort
     return result
+
+
+def investigate_churn(region_id: int | None = None, rank_by: str | None = None) -> dict:
+    """One-call churn investigation for a region (default: worst by churn rate or revenue at risk)."""
+    params: dict = {}
+    if region_id is not None:
+        params["region_id"] = region_id
+    if rank_by:
+        params["rank_by"] = rank_by
+    try:
+        r = httpx.get(f"{_DATA_FETCH_URL}/customers/investigate-churn", params=params, timeout=_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPStatusError as exc:
+        return {"error": f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def compare_customer(customer_id: str) -> dict:
+    """One customer's billing, QoE and support values vs stable customers in their region."""
+    try:
+        r = httpx.get(f"{_DATA_FETCH_URL}/customers/{quote(str(customer_id).strip(), safe='')}/compare",
+                      timeout=_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPStatusError as exc:
+        return {"error": f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"}
+    except Exception as exc:
+        return {"error": str(exc)}
 
 
 def query_db(group_by: str = "region_id") -> dict:
