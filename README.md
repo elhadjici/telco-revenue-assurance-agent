@@ -58,10 +58,10 @@ The full stack deploys with a single command. Choose the option that matches you
 |-----------|-------------|-------------|
 | `STORAGE_CLASS` | Always | PVC storage class for DSPA and object storage (e.g. `gp3-csi`) |
 | `LLM_URL` | Remote LLM | Base URL of an OpenAI-compatible vLLM endpoint (e.g. `https://my-vllm.apps.cluster/v1`) |
-| `LLM_API_TOKEN` | Remote LLM with auth | Bearer token for the remote endpoint — omit if the endpoint has no auth |
-| `LLM_API_TOKEN_SECRET` | Remote/local LLM with auth (CI) | Name of an existing Kubernetes Secret (key `LLM_API_TOKEN`) — preferred over `LLM_API_TOKEN` in CI; the token is injected as an env var and never appears on the command line or in logs |
-| `LLM_MODEL_NAME` | Local LLM | Model key or HuggingFace name to serve in-cluster. Must match an entry in `deploy/helm/llm-service/values.yaml` (e.g. `meta-llama/Llama-3.1-8B-Instruct`). Run `make deploy-llm-service` without a valid key to see the list of supported models. |
-| `LLM_MODEL_ID` | Local LLM (unlisted models) | HuggingFace repo to override the chart entry's model ID — required only when `LLM_MODEL_NAME` is a key not present in the chart |
+| `LLM_API_TOKEN` | Optional | **Remote LLM:** bearer token for the endpoint — omit if it has no auth. **Local LLM:** protects the in-cluster vLLM with an API key; stored in Secret `llm-api-token` and shared by vLLM and OGX-AI. Values containing `$` must be supplied via `LLM_API_TOKEN_SECRET` instead |
+| `LLM_API_TOKEN_SECRET` | Optional | Name of an existing Secret with key `LLM_API_TOKEN`, used instead of `LLM_API_TOKEN` so the token never appears on the command line |
+| `LLM_MODEL_NAME` | Optional | **Remote LLM:** the exact model name the endpoint serves, as listed by `<LLM_URL>/models` (default `meta-llama/Llama-3.1-8B-Instruct`). **Local LLM:** the key of a model entry in `deploy/helm/llm-service/values.yaml`, e.g. `llama-3-2-3b-instruct` (default `llama-3-1-8b-instruct`). See the notes under Option A and Option B |
+| `LLM_MODEL_ID` | Local LLM, optional | Overrides the entry's Hugging Face model ID, e.g. `RedHatAI/Llama-3.3-70B-Instruct-quantized.w8a8`. Required for a model not in the chart; such a model gets generic settings (1 GPU, no tool-calling arguments) |
 | `HF_TOKEN` | Local LLM | HuggingFace access token — required to pull gated models |
 
 ### Option A — Remote LLM
@@ -78,6 +78,15 @@ make deploy-all \
 
 > `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication. In CI environments prefer `LLM_API_TOKEN_SECRET=<secret-name>` to keep the token out of command-line logs.
 
+**Model name (`LLM_MODEL_NAME`)** — must match, character for character, a model id returned by the endpoint:
+
+```bash
+curl -s <LLM_URL>/models          # add: -H "Authorization: Bearer <token>" if the endpoint needs one
+# {"data":[{"id":"meta-llama/Llama-3.1-8B-Instruct", ...}]}
+```
+
+Omit `LLM_MODEL_NAME` if the endpoint serves `meta-llama/Llama-3.1-8B-Instruct` (the default); otherwise pass the id exactly as listed, e.g. `LLM_MODEL_NAME=mistralai/Mistral-7B-Instruct-v0.3`. A shortened form such as `llama-3-1-8b-instruct` only works if the endpoint itself serves that name — otherwise the deploy succeeds but the AI assistant fails with "model does not exist".
+
 ### Option B — Local LLM (GPU required)
 
 Use this to deploy vLLM in-cluster. A GPU node with at least 1× NVIDIA A10 / A100 / L40S is required.
@@ -90,11 +99,31 @@ Use this to deploy vLLM in-cluster. A GPU node with at least 1× NVIDIA A10 / A1
 make deploy-all \
   NAMESPACE=telco-local-llm \
   STORAGE_CLASS=gp3-csi \
-  LLM_MODEL_NAME=meta-llama/Llama-3.1-8B-Instruct \
+  LLM_MODEL_NAME=llama-3-1-8b-instruct \
   HF_TOKEN=<token>
 ```
 
 > `deploy-all` automatically deploys vLLM in-cluster when `LLM_URL` is not set, waits for the `InferenceService` to be `Ready`, then proceeds with the rest of the stack.
+
+**Model name (`LLM_MODEL_NAME`)** — use the **key** of a model entry in `deploy/helm/llm-service/values.yaml`. The entry provides the model's Hugging Face id, GPU, memory and tool-calling settings, so you never type the full model name:
+
+```bash
+# list the available keys
+sed -n '/^models:/,/^[^ ]/p' deploy/helm/llm-service/values.yaml | grep -E '^  [a-z0-9.-]+:$'
+```
+
+An unknown key stops the deploy before anything is installed and prints the list of valid keys. A Hugging Face name (e.g. `meta-llama/Llama-3.2-3B-Instruct`) is also accepted for most entries, but not all — for example `meta-llama/Llama-3.3-70B-Instruct` selects `llama-3-3-70b-instruct`, never `llama-3-3-70b-instruct-quantization-fp8` — so prefer the key.
+
+To serve a model that has no entry, pass the key of a similar entry (to reuse its settings) plus the model's Hugging Face id:
+
+```bash
+make deploy-all \
+  NAMESPACE=telco-local-llm \
+  STORAGE_CLASS=gp3-csi \
+  LLM_MODEL_NAME=llama-3-1-8b-instruct \
+  LLM_MODEL_ID=RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8 \
+  HF_TOKEN=<token>
+```
 
 ### What deploy-all does
 
