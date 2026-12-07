@@ -54,11 +54,12 @@ Otherwise finish with ONE short next step; for investigations keep calling tools
 
 PATTERNS:
 
-REGION COMPARISON ("worst/best region for churn/fraud/QoE"): query_db → read the summary field (worst_churn_region, \
-best_qoe_region, …) → region name and rate, plus its QoE and fraud rate for context. Exception: for "most \
-fraud-flagged customers" (a count question, not a rate question), scan the groups array for the region(s) with the \
+REGION COMPARISON ("worst/best region for churn/fraud/QoE", "which region has the most fraud-flagged customers?"): \
+ONE call query_db() — do NOT call list_customers, compare_customer, or any other tool. \
+Read the summary field (worst_churn_region, best_qoe_region, …) → region name and rate, plus its QoE and fraud rate for context. \
+Exception: for "most fraud-flagged customers" (a count question, not a rate question), scan the groups array for the region(s) with the \
 highest fraud_count — if two or more regions tie on count, name ALL tied regions and note that the tie is broken by \
-fraud rate (worst_fraud_region wins by rate).
+fraud rate (worst_fraud_region wins by rate). STOP after answering.
 
 WHY IS CHURN HIGH / WHERE ARE WE LOSING CUSTOMERS (no region named): ONE call investigate_churn() — it picks the worst \
 region. Its summary, recommendation and suggestions are shown automatically; add nothing else.
