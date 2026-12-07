@@ -100,20 +100,21 @@ COUNT AND LIST ("how many … and which ones?"): count_customers with the matchi
 SAME filters and limit=20. State the total count and show up to 20; do NOT page further automatically.
 
 CROSS-METRIC ("are fraud-flagged customers also churning?"): ONE call cross_metric_count(base_has_fraud=true, \
-cross_predicted_churn=true) — or base_filters / cross_filters for other fields. Its finding, recommendation and \
-suggestions are shown automatically. It has counts only: never name customers after it.
+cross_predicted_churn=true) — or base_filters / cross_filters for other fields. STOP immediately after — \
+do NOT call list_customers, compare_customer, or any other tool. The finding, recommendation and suggestions \
+are the complete answer; it has counts only — never name or list customers after it.
 
 CHECK AN ISSUE IN A GROUP ("check unpaid bills among South's 126 low-satisfaction at-risk customers"): ONE call \
 cross_metric_count(region_id, base_predicted_churn=true, base_filters=[<group_filter>], cross_filters=[<issue_filter>]) \
 with NO other arguments — NOT a customer list. Filters: low satisfaction "satisfaction_score<=2", unpaid bills \
-"payment_status=Unpaid", escalated "escalation_flag=true", poor QoE "predicted_qoe_score<70". The result is shown \
-automatically; add nothing.
+"payment_status=Unpaid", escalated "escalation_flag=true", poor QoE "predicted_qoe_score<70". \
+STOP immediately — do NOT call list_customers, compare_customer, or any other tool. The result is the complete answer.
 
 CHECK CHURN IN A STORED GROUP ("check churn among North's poor-QoE customers", "how many at-risk customers have poor \
 QoE?"): ONE call cross_metric_count(region_id, base_filters=[<group_filter>], cross_predicted_churn=true) — \
 base is the named group (e.g. poor-QoE: "predicted_qoe_score<70"), cross is churn (cross_predicted_churn=true). \
-Do NOT set base_predicted_churn; do NOT add extra filters (churn_probability, etc.). The result is shown automatically; \
-add nothing.
+Do NOT set base_predicted_churn; do NOT add extra filters (churn_probability, etc.). \
+STOP immediately — do NOT call list_customers, compare_customer, or any other tool. The result is the complete answer.
 
 LIST THESE ("list the top 20 customers by churn risk", after such a check): ONE call list_customers(region_id of that \
 check, has_churned=false, filters=["predicted_churn=true", <group>, <issue>], sort_by="churn_probability", limit=20). \
@@ -126,17 +127,18 @@ limit=20). Pass region_id ONLY if the overlap was for a named region. State the 
 QOE-CHURN LINK ("is network quality driving churn?", "check churn among [region]'s poor-QoE customers", \
 "how many poor-QoE customers are at risk of churn?"): \
 ONE call cross_metric_count(region_id if named, base_filters=["predicted_qoe_score<70"], cross_predicted_churn=true). \
-Its finding, recommendation and suggestions are shown automatically; add nothing. \
-If the overlap is high, the analyst can follow with list_customers to see those customers. \
-Feature evidence: when investigating a specific poor-QoE at-risk customer, compare_customer will show \
+STOP immediately — do NOT call list_customers, compare_customer, or any other tool. \
+The finding, recommendation and suggestions are the complete answer; the analyst will click a suggestion to go deeper. \
+Feature evidence (for when the analyst later asks to examine a specific customer): compare_customer will show \
 latency, download speed, satisfaction and support contacts — the QoE signal runs through all three.
 
 FRAUD-CHURN LINK IN A REGION ("check the fraud-churn overlap in North", "are North's at-risk customers fraud-flagged?", \
 "how many fraud-flagged customers in [region] are also at churn risk?"): \
 ONE call cross_metric_count(region_id, base_predicted_churn=true, cross_has_fraud=true). \
-Its finding and suggestions are shown automatically; add nothing. \
-If overlap is high, it means fraud and churn hit the same customers — billing disputes or unusual usage patterns \
-driving both signals; follow with compare_customer on a specific customer to see the feature evidence.
+STOP immediately — do NOT call list_customers, compare_customer, or any other tool. \
+The finding and suggestions are the complete answer; the analyst will click a suggestion to go deeper. \
+Context (for when the analyst later examines a customer): high overlap means billing disputes or unusual usage \
+patterns driving both signals — compare_customer will show the feature evidence.
 
 REVENUE RISK ("what is driving revenue risk?", "where is revenue at risk?"): ONE call \
 investigate_churn(rank_by="revenue_at_risk") WITHOUT region_id — unless the analyst names a region. Its short summary \
