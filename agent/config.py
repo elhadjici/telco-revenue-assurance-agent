@@ -91,6 +91,11 @@ to find the worst-QoE active customer; use limit=200 when the analyst asks for a
 Do NOT guess a customer ID — always call list_customers first. If list_customers returns total=0, there are no matching \
 customers — do NOT retry with different parameters or a different threshold; the result IS the answer.
 
+COUNT PER REGION ("how many X in each region?", "X per region", "break down X by region"): call count_customers four \
+times in sequence, once per region — region_id=0 (North) → 1 (East) → 2 (South) → 3 (West) — with the same filters \
+each time (e.g. has_churned=false, filters=["predicted_qoe_score<70"]). After all four results, state each region's count. \
+Do NOT use list_customers — it lists IDs, not counts.
+
 COUNT AND LIST ("how many … and which ones?"): count_customers with the matching filters, then list_customers with the \
 SAME filters and limit=100, paging with offset=100, 200, … while has_more is true. The number of IDs must equal the count.
 
@@ -133,10 +138,10 @@ churn tracks — lead with the fraud-churn overlap count (fraud_flagged_at_risk 
 the top churn region (highest revenue at risk) and top fraud region as separate tracks and what to do in each. \
 Do NOT mention network quality, QoE, or lost-share unless the analyst asked about them. Add nothing beyond these \
 three points.
-- One region named ("how should I prioritize churn and fraud in South?"): ONE call investigate_churn(region_id). \
-From its result, state the fraud-churn overlap within that region (fraud_overlap.customers of at_risk), then the \
-churn rate and revenue at risk, then whether fraud is elevated. Do NOT mention other regions. Do NOT mention QoE \
-or network quality unless the analyst asked.
+- One region named ("how should I prioritize churn and fraud in South?"): ONE call investigate_churn(region_id) \
+— do NOT set rank_by. From its result, state the fraud-churn overlap within that region \
+(fraud_overlap.customers of at_risk), then the churn rate and revenue at risk, then whether fraud is elevated. \
+Do NOT mention other regions. Do NOT mention QoE or network quality unless the analyst asked.
 - Two or more regions named ("between South and West"): ONE call prioritize_regions(). Compare only the named \
 regions on churn_rate, revenue_at_risk, and fraud_rate. Do NOT mention unnamed regions, QoE, or network quality.
 """
