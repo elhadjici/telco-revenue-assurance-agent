@@ -128,35 +128,43 @@ CREATE TABLE IF NOT EXISTS transactions (
 REGION_PROFILES = {
     0: {  # North — fraud + churn hub  (Edge 2: fraud-churn link)
         "name": "North",
-        "churn_weight": 2.5,         # 2.5× more likely to get has_churned=True customers
-        "qoe_max_quantile": 0.75,    # moderate QoE: draw from bottom 75% of region readings
-        "satisfaction_shift": -0.8,  # billing-dispute dissatisfaction (independent of QoE)
-        "support_shift": 1.2,        # more support contacts
-        "fraud_churn_bias": 4.0,     # fraud transactions concentrated on highest-risk customers
+        "churn_weight": 2.5,            # 2.5× more likely to get has_churned=True customers
+        "qoe_max_quantile": 0.90,       # good QoE: draw from bottom 90% of region readings
+        "qoe_latency_shift_ms": -6,     # 6 ms better latency vs raw Starlink reading
+        "qoe_download_shift_mbps": 8,   # 8 Mbps more download bandwidth
+        "satisfaction_shift": -0.8,     # billing-dispute dissatisfaction (independent of QoE)
+        "support_shift": 1.2,           # more support contacts
+        "fraud_churn_bias": 4.0,        # fraud transactions concentrated on highest-risk customers
     },
     1: {  # East — QoE + churn hub  (Edge 1: QoE-churn link, worst overall)
         "name": "East",
-        "churn_weight": 3.0,         # 3× more likely to get has_churned=True customers
-        "qoe_max_quantile": 0.18,    # very poor QoE: bottom 18% of region readings
-        "satisfaction_shift": -1.5,  # network-driven low satisfaction
-        "support_shift": 2.5,        # many support contacts from network complaints
-        "fraud_churn_bias": 1.0,     # no fraud-churn bias (fraud is random here)
+        "churn_weight": 3.0,            # 3× more likely to get has_churned=True customers
+        "qoe_max_quantile": 0.30,       # very poor QoE: bottom 30% of region readings
+        "qoe_latency_shift_ms": 0,      # no improvement — keep latency bad
+        "qoe_download_shift_mbps": 0,   # no improvement — keep bandwidth bad
+        "satisfaction_shift": -1.5,     # network-driven low satisfaction
+        "support_shift": 2.5,           # many support contacts from network complaints
+        "fraud_churn_bias": 1.0,        # no fraud-churn bias (fraud is random here)
     },
     2: {  # South — reference region  (healthy baseline)
         "name": "South",
-        "churn_weight": 0.4,         # fewer has_churned=True customers
-        "qoe_max_quantile": 1.0,     # excellent QoE: full range of readings
-        "satisfaction_shift": 0.5,   # good QoE → satisfied customers
-        "support_shift": -0.8,       # fewer support contacts
-        "fraud_churn_bias": 0.5,     # fraud less likely among at-risk customers
+        "churn_weight": 0.4,            # fewer has_churned=True customers
+        "qoe_max_quantile": 1.0,        # excellent QoE: full range of readings
+        "qoe_latency_shift_ms": -12,    # 12 ms better latency (best in network)
+        "qoe_download_shift_mbps": 15,  # 15 Mbps more download (best in network)
+        "satisfaction_shift": 0.5,      # good QoE → satisfied customers
+        "support_shift": -0.8,          # fewer support contacts
+        "fraud_churn_bias": 0.5,        # fraud less likely among at-risk customers
     },
     3: {  # West — early warning  (Edge 1 signal, low churn risk today)
         "name": "West",
-        "churn_weight": 1.2,         # slightly above baseline
-        "qoe_max_quantile": 0.42,    # moderate-poor QoE: bottom 42% of region readings
-        "satisfaction_shift": -0.4,  # mild satisfaction decline from QoE
-        "support_shift": 0.8,        # slightly more support contacts
-        "fraud_churn_bias": 1.5,     # slight fraud-churn bias
+        "churn_weight": 1.2,            # slightly above baseline
+        "qoe_max_quantile": 0.60,       # moderate QoE: bottom 60% of region readings
+        "qoe_latency_shift_ms": -3,     # slight latency improvement
+        "qoe_download_shift_mbps": 4,   # slight download improvement
+        "satisfaction_shift": -0.4,     # mild satisfaction decline from QoE
+        "support_shift": 0.8,           # slightly more support contacts
+        "fraud_churn_bias": 1.5,        # slight fraud-churn bias
     },
 }
 
@@ -445,6 +453,26 @@ def assign_regions(
             out.loc[mask, "SupportInteractionCount"] = (
                 out.loc[mask, "SupportInteractionCount"].astype(float) + sup_shift
             ).clip(0, None).round().astype(int)
+
+    # ── QoE feature shifts: improve network quality for reference/better regions ─
+    # Additive shifts to latency and download so the QoE scoring model predicts
+    # higher QoE for North and South after the pipeline runs. East gets no shifts
+    # (keep it bad to preserve the QoE-churn story). Values are clipped to
+    # physically plausible bounds.
+    for region_id, profile in profiles.items():
+        mask = out["region_id"] == region_id
+        if not mask.any():
+            continue
+        lat_shift = profile.get("qoe_latency_shift_ms", 0)
+        dl_shift  = profile.get("qoe_download_shift_mbps", 0)
+        if lat_shift:
+            out.loc[mask, "qoe_latency_ms"] = (
+                out.loc[mask, "qoe_latency_ms"] + lat_shift
+            ).clip(5, None)
+        if dl_shift:
+            out.loc[mask, "qoe_download_mbps"] = (
+                out.loc[mask, "qoe_download_mbps"] + dl_shift
+            ).clip(0, None)
 
     # ── Logging ────────────────────────────────────────────────────────────────
     log.info("[3/4] Region assignment (per-region profiles):")

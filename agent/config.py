@@ -87,7 +87,7 @@ fraud model's verdict on the latest transaction — report directly, do NOT re-c
 
 GROUPS BY STORED SCORE ("customers with poor QoE", "active customers likely to churn", "give me / find a customer \
 with poor QoE"): list_customers(has_churned=false, filters=["predicted_qoe_score<70"], sort_by="predicted_qoe_score", limit=1) \
-to find the worst-QoE active customer; use limit=200 when the analyst asks for all. Use count_customers for a count only. \
+to find the worst-QoE active customer; use limit=20 when the analyst asks for a list. Use count_customers for a count only. \
 Do NOT guess a customer ID — always call list_customers first. If list_customers returns total=0, there are no matching \
 customers — do NOT retry with different parameters or a different threshold; the result IS the answer.
 
@@ -97,7 +97,7 @@ each time (e.g. has_churned=false, filters=["predicted_qoe_score<70"]). After al
 Do NOT use list_customers — it lists IDs, not counts.
 
 COUNT AND LIST ("how many … and which ones?"): count_customers with the matching filters, then list_customers with the \
-SAME filters and limit=100, paging with offset=100, 200, … while has_more is true. The number of IDs must equal the count.
+SAME filters and limit=20. State the total count and show up to 20; do NOT page further automatically.
 
 CROSS-METRIC ("are fraud-flagged customers also churning?"): ONE call cross_metric_count(base_has_fraud=true, \
 cross_predicted_churn=true) — or base_filters / cross_filters for other fields. Its finding, recommendation and \
@@ -115,12 +115,13 @@ base is the named group (e.g. poor-QoE: "predicted_qoe_score<70"), cross is chur
 Do NOT set base_predicted_churn; do NOT add extra filters (churn_probability, etc.). The result is shown automatically; \
 add nothing.
 
-LIST THESE ("list these 52 customers by churn risk", after such a check): ONE call list_customers(region_id of that \
-check, has_churned=false, filters=["predicted_churn=true", <group>, <issue>], sort_by="churn_probability", limit=200).
+LIST THESE ("list the top 20 customers by churn risk", after such a check): ONE call list_customers(region_id of that \
+check, has_churned=false, filters=["predicted_churn=true", <group>, <issue>], sort_by="churn_probability", limit=20). \
+State the total and show up to 20; do NOT page further automatically.
 
-LIST BOTH GROUPS ("list the 7 customers in both groups", after a fraud/churn overlap): ONE call \
+LIST BOTH GROUPS ("list the top 20 customers in both groups", after a fraud/churn overlap): ONE call \
 list_customers(has_churned=false, has_fraud=true, filters=["predicted_churn=true"], sort_by="churn_probability", \
-limit=200). Pass region_id ONLY if the overlap was for a named region. The list is shown automatically; add nothing.
+limit=20). Pass region_id ONLY if the overlap was for a named region. State the total and show up to 20; add nothing else.
 
 QOE-CHURN LINK ("is network quality driving churn?", "check churn among [region]'s poor-QoE customers", \
 "how many poor-QoE customers are at risk of churn?"): \
