@@ -183,10 +183,12 @@ TOOL_DEFINITIONS: list[dict] = [
             "Pre-computed summary fields — read these DIRECTLY for best/worst questions, do NOT scan the groups array: "
             "'worst_churn_region' (highest churn rate), "
             "'best_churn_region'  (lowest churn rate = safest), "
-            "'worst_fraud_region' (highest fraud rate), "
+            "'worst_fraud_region' (highest fraud RATE — do NOT use this for count questions), "
             "'best_fraud_region'  (lowest fraud rate = safest), "
             "'worst_qoe_region'   (lowest avg QoE score), "
             "'best_qoe_region'    (highest avg QoE score). "
+            "Exception for count questions ('most fraud-flagged customers'): ignore worst_fraud_region and "
+            "sort groups by fraud_count descending to find the region with the highest COUNT. "
             "Each summary includes the region_id — always map it to its name (0=North,1=East,2=South,3=West) when answering."
         ),
         "parameters": {
