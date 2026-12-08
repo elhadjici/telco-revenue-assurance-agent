@@ -225,8 +225,16 @@ def _strip_shown_summaries(text: str, history: list[dict]) -> str:
         except ValueError:
             continue
         summary = payload.get("summary")
-        if summary and summary in text:
-            text = text.replace(summary, "")
+        if summary:
+            if summary in text:
+                text = text.replace(summary, "")
+            else:
+                # LLM rephrased the opening — strip any sentence it copied verbatim
+                summary_sentences = set(s.strip() for s in _SENTENCE_END.split(summary) if s.strip())
+                text_parts = _SENTENCE_END.split(text)
+                kept = [s for s in text_parts if not s.strip() or s.strip() not in summary_sentences]
+                if len(kept) < len(text_parts):
+                    text = " ".join(s for s in kept if s.strip())
         if payload.get("sort_by"):
             shown_ids.update(payload.get("customer_ids") or [])
     if shown_ids:
