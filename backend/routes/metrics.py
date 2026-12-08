@@ -17,10 +17,11 @@ router = APIRouter(prefix="/api/metrics")
 _CUSTOMER_SQL = text("""
     SELECT
         COUNT(*)                                                                        AS total,
-        AVG(CASE WHEN predicted_churn THEN 1.0 ELSE 0.0 END)                           AS churn_rate,
+        (SUM(CASE WHEN predicted_churn AND NOT has_churned THEN 1.0 ELSE 0.0 END)
+         / NULLIF(SUM(CASE WHEN NOT has_churned THEN 1.0 ELSE 0.0 END), 0))            AS churn_rate,
         AVG(avg_bill_amount)                                                            AS avg_bill_amount,
-        SUM(CASE WHEN NOT COALESCE(predicted_churn, false) THEN 1 ELSE 0 END)          AS active_count,
-        SUM(CASE WHEN COALESCE(predicted_churn, false) THEN avg_bill_amount ELSE 0.0 END) AS revenue_at_risk
+        SUM(CASE WHEN NOT has_churned THEN 1 ELSE 0 END)                               AS active_count,
+        SUM(CASE WHEN predicted_churn AND NOT has_churned THEN avg_bill_amount ELSE 0.0 END) AS revenue_at_risk
     FROM customers
     WHERE predicted_churn IS NOT NULL
 """)
@@ -41,8 +42,11 @@ _REGION_SQL = text("""
     SELECT
         c.region_id,
         COUNT(*)                                                                        AS customer_count,
-        SUM(CASE WHEN c.predicted_churn THEN 1 ELSE 0 END)                             AS churn_count,
-        ROUND(AVG(CASE WHEN c.predicted_churn THEN 1.0 ELSE 0.0 END)::numeric, 4)      AS churn_rate,
+        SUM(CASE WHEN c.predicted_churn AND NOT c.has_churned THEN 1 ELSE 0 END)       AS churn_count,
+        ROUND(
+            (SUM(CASE WHEN c.predicted_churn AND NOT c.has_churned THEN 1.0 ELSE 0.0 END)
+             / NULLIF(SUM(CASE WHEN NOT c.has_churned THEN 1.0 ELSE 0.0 END), 0))::numeric, 4
+        )                                                                               AS churn_rate,
         ROUND(AVG(c.predicted_qoe_score)::numeric, 1)                                  AS avg_qoe_score,
         MODE() WITHIN GROUP (ORDER BY c.season)                                         AS season,
         COALESCE(SUM(CASE WHEN t.predicted_fraud THEN 1 ELSE 0 END), 0)                AS fraud_count,
