@@ -39,16 +39,19 @@ export async function fetchDashboardData(): Promise<DashboardData> {
     metrics: {
       revenueAtRisk: d.customers.revenue_at_risk,
       churnRate: d.customers.churn_rate,
-      churnCount: Math.round(total * d.customers.churn_rate),
+      // Churn figures cover active customers only (those who already left cannot be at risk).
+      churnCount: d.customers.churn_count ?? Math.round(d.customers.active_count * d.customers.churn_rate),
       fraudRate: d.transactions.fraud_rate,
       fraudCount: d.transactions.fraud_count,
       totalCount: total,
+      activeCount: d.customers.active_count ?? total,
       qoeAverageScore: d.avg_qoe_score,
       qoeDistribution,
     },
     regions: (d.regions as Array<{
       region_id: number;
       customer_count: number;
+      active_count?: number;
       churn_count: number;
       churn_rate: number;
       fraud_count: number;
@@ -59,8 +62,8 @@ export async function fetchDashboardData(): Promise<DashboardData> {
       .map((r) => ({
         region: REGION_NAMES[r.region_id] ?? `Region ${r.region_id}`,
         regionId: r.region_id,
-        customers: r.customer_count,
-        churnCount: r.churn_count ?? Math.round(r.customer_count * r.churn_rate),
+        customers: r.active_count ?? r.customer_count,
+        churnCount: r.churn_count ?? Math.round((r.active_count ?? r.customer_count) * r.churn_rate),
         churnRate: r.churn_rate,
         fraudCount: r.fraud_count ?? 0,
         fraudRate: r.fraud_rate ?? 0,

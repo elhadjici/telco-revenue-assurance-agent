@@ -145,23 +145,29 @@ oc get secrets -n telco-revenue-assurance-agent | grep -i postgres
 
 ## 5 — Verify deployment
 
-```bash
-# Get the Route URL
-BACKEND_URL=$(oc get route backend -n telco-revenue-assurance-agent -o jsonpath='{.spec.host}')
+The backend Route is disabled (no external exposure); use `oc port-forward` for local checks.
 
+```bash
+# Forward the backend port locally (keep this terminal open)
+oc port-forward svc/backend 8000:8000 -n telco-revenue-assurance-agent
+```
+
+In a second terminal:
+
+```bash
 # Health check
-curl -s https://$BACKEND_URL/health
+curl -s http://localhost:8000/health
 # → {"status":"ok"}
 
 # Dashboard metrics
-curl -s https://$BACKEND_URL/api/metrics/dashboard | python3 -m json.tool
+curl -s http://localhost:8000/api/metrics/dashboard | python3 -m json.tool
 
 # Create a chat session
-SESSION=$(curl -s -X POST https://$BACKEND_URL/api/chat/sessions | python3 -c "import sys,json; print(json.load(sys.stdin)['session_id'])")
+SESSION=$(curl -s -X POST http://localhost:8000/api/chat/sessions | python3 -c "import sys,json; print(json.load(sys.stdin)['session_id'])")
 echo "Session: $SESSION"
 
 # Send a message and stream the response
-curl -N -s -X POST https://$BACKEND_URL/api/chat/sessions/$SESSION/turns \
+curl -N -s -X POST http://localhost:8000/api/chat/sessions/$SESSION/turns \
   -H "Content-Type: application/json" \
   -d '{"message": "What is the overall churn rate and which region has the worst QoE?"}'
 ```

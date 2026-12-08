@@ -17,7 +17,8 @@ class TurnRequest(BaseModel):
 
 class CustomerMetrics(BaseModel):
     total: int
-    churn_rate: float
+    churn_rate: float       # predicted churn among active customers (churn_count / active_count)
+    churn_count: int        # active customers predicted to churn ("at risk")
     avg_bill_amount: float
     active_count: int       # has_churned=False — candidates for prediction
     revenue_at_risk: float  # SUM(avg_bill_amount) for active customers
@@ -32,9 +33,10 @@ class TransactionMetrics(BaseModel):
 
 class RegionMetrics(BaseModel):
     region_id: int
-    customer_count: int
-    churn_count: int
-    churn_rate: float
+    customer_count: int     # all customers, including those who already left
+    active_count: int       # has_churned=False
+    churn_count: int        # active customers predicted to churn ("at risk")
+    churn_rate: float       # churn_count / active_count
     avg_qoe_score: float    # 0-100 scale
     season: str
     fraud_count: int

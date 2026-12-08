@@ -15,12 +15,16 @@ os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost/test")
 
 def _make_row(data: dict) -> MagicMock:
     row = MagicMock()
-    row.__getitem__ = lambda self, k: data[k]
+    row.__getitem__ = lambda self, k: data.get(k)
     return row
 
 
-def _mock_session(cust_row, txn_row, region_rows):
-    """Build an async context-manager mock that returns three sequential query results."""
+_QOE = {"avg_qoe_score": 80.0, "poor": 1, "fair": 2, "good": 3}
+
+
+def _mock_session(cust_row, txn_row, region_rows, qoe_row=None):
+    """Build an async context-manager mock that returns the four sequential query results
+    (customers, transactions, regions, QoE distribution)."""
     def _make_result(row_or_rows, *, many=False):
         result = MagicMock()
         mapping = MagicMock()
@@ -36,6 +40,7 @@ def _mock_session(cust_row, txn_row, region_rows):
         _make_result(cust_row),
         _make_result(txn_row),
         _make_result(region_rows, many=True),
+        _make_result(qoe_row or _make_row(_QOE)),
     ])
     ctx = MagicMock()
     ctx.__aenter__ = AsyncMock(return_value=session)
@@ -49,8 +54,8 @@ async def test_dashboard_returns_correct_structure():
 
     cust  = _make_row({"total": 1000, "churn_rate": 0.25, "avg_bill_amount": 75.50, "active_count": 750})
     txn   = _make_row({"total": 50000, "fraud_rate": 0.02, "distinct_customers": 900})
-    regs  = [_make_row({"region_id": 0, "customer_count": 250, "churn_rate": 0.35,
-                         "avg_qoe_score": 45.0, "season": "Winter", "weather": "Cloudy"})]
+    regs  = [_make_row({"region_id": 0, "customer_count": 250, "active_count": 200, "churn_count": 70,
+                         "churn_rate": 0.35, "avg_qoe_score": 45.0, "season": "Winter", "weather": "Cloudy"})]
 
     with patch("backend.routes.metrics.SessionLocal", return_value=_mock_session(cust, txn, regs)):
         result = await dashboard()
@@ -62,6 +67,7 @@ async def test_dashboard_returns_correct_structure():
     assert len(result.regions) == 1
     assert result.regions[0].region_id == 0
     assert result.regions[0].season == "Winter"
+    assert result.regions[0].active_count == 200 and result.regions[0].churn_count == 70
 
 
 @pytest.mark.asyncio
@@ -95,3 +101,23 @@ async def test_dashboard_handles_null_aggregates():
     assert result.customers.churn_rate == 0.0
     assert result.transactions.fraud_rate == 0.0
     assert result.regions == []
+
+
+@pytest.mark.asyncio
+async def test_churn_figures_cover_active_customers_only():
+    """Customers who already left are not "at risk": churn_count/churn_rate come from active customers."""
+    from backend.routes import metrics
+
+    sql = " ".join(str(metrics._CUSTOMER_SQL).split())
+    assert "NOT has_churned AND predicted_churn THEN 1" in sql
+    assert "FILTER (WHERE NOT has_churned)" in sql
+    region_sql = " ".join(str(metrics._REGION_SQL).split())
+    assert "NOT c.has_churned AND c.predicted_churn THEN 1 ELSE 0 END) AS churn_count" in region_sql
+    assert "FILTER (WHERE NOT c.has_churned)" in region_sql
+
+    cust = _make_row({"total": 1000, "churn_rate": 0.0713, "churn_count": 149, "avg_bill_amount": 75.5,
+                      "active_count": 2090, "revenue_at_risk": 14777.27})
+    txn = _make_row({"total": 1000, "fraud_rate": 0.017, "fraud_count": 17, "distinct_customers": 1000})
+    with patch("backend.routes.metrics.SessionLocal", return_value=_mock_session(cust, txn, [])):
+        result = await metrics.dashboard()
+    assert result.customers.churn_count == 149 and result.customers.active_count == 2090
