@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import insights
 from .db import SessionLocal, engine
 from .filters import FilterError, build_where
 from .models import CustomerFetchRequest, FetchResponse, TransactionFetchRequest
@@ -65,6 +66,7 @@ _SORTS = {
     "late_fee": ("late_fee", "DESC"),
     "satisfaction_score": ("satisfaction_score", "ASC"),
     "predicted_qoe_score": ("predicted_qoe_score", "ASC"),
+    "avg_bill_amount": ("avg_bill_amount", "DESC"),
 }
 
 
@@ -120,6 +122,8 @@ async def sample_customers(
         if sort_by:
             response["sort_by"] = sort_by
             response["values"] = [None if row[1] is None else round(float(row[1]), 3) for row in rows]
+            response["suggestions"] = insights.ranked_list_suggestions(
+                ids[0] if ids else None, len(ids), _REGION_NAMES.get(region_id) if region_id is not None else None)
         return response
     except SQLAlchemyError:
         log.exception("Database error in /customers/sample")
@@ -186,6 +190,11 @@ async def cross_count_customers(
     cross_exprs = _named_exprs(
         {"has_fraud": cross_has_fraud, "predicted_churn": cross_predicted_churn}
     ) + list(cross_filters or [])
+    # A churn prediction only matters for active customers (one who already left is not "at risk"),
+    # unless the caller filters on has_churned explicitly.
+    for exprs, churn_flag in ((base_exprs, base_predicted_churn), (cross_exprs, cross_predicted_churn)):
+        if churn_flag is not None and not any(e.strip().startswith("has_churned") for e in base_exprs + cross_exprs):
+            exprs.append("has_churned=false")
 
     try:
         base_join, base_where, base_params = build_where({}, base_exprs)
@@ -207,44 +216,72 @@ async def cross_count_customers(
         if base_has_fraud is not None:
             parts.append("fraud-flagged" if base_has_fraud else "clean")
         if base_predicted_churn is not None:
-            parts.append("predicted-churn" if base_predicted_churn else "predicted-stable")
+            parts.append("at-risk" if base_predicted_churn else "active predicted-stable")
+        # Known group filters in plain words ("low-satisfaction"), others as written.
+        plain = [insights.filter_phrase(e) for e in (base_filters or [])]
         if base_filters:
-            parts.append(f"({', '.join(base_filters)})")
-        base_label = " + ".join(parts) + " customers" if parts else "customers"
+            known = [p[0] for p in plain if p]
+            other = [e for e, p in zip(base_filters, plain) if not p]
+            parts[:0] = known
+            if other:
+                parts.append(f"({', '.join(other)})")
+        base_label = " ".join(parts) + " customers" if parts else "customers"
+
         cross_parts = []
         if cross_has_fraud is not None:
             cross_parts.append("fraud-flagged" if cross_has_fraud else "clean")
         if cross_predicted_churn is not None:
-            cross_parts.append("predicted to churn" if cross_predicted_churn else "predicted to stay")
-        if cross_filters:
-            cross_parts.append(f"matching {', '.join(cross_filters)}")
+            cross_parts.append("active customers predicted to churn" if cross_predicted_churn
+                               else "active customers predicted to stay")
+        for e in cross_filters or []:
+            phrase = insights.filter_phrase(e)
+            cross_parts.append(phrase[1].removeprefix("have ") if phrase else f"matching {e}")
         cross_label = " and ".join(cross_parts) or "in the overlap"
+        cross_verb = "also have" if cross_filters and not cross_has_fraud and cross_predicted_churn is None \
+            and all(insights.filter_phrase(e) for e in cross_filters) else "are also"
 
-        # The fraud-vs-churn business conclusions only make sense for that pairing.
+        # Use overlap semantics (not group-check) when:
+        #   - pure fraud-churn pairing (no filters), OR
+        #   - cross is predicted_churn and base is NOT already a predicted_churn group
+        #     (e.g. QoE-churn: base_filters=["predicted_qoe_score<70"], cross_predicted_churn=True)
         fraud_churn_only = not base_filters and not cross_filters
+        use_overlap = fraud_churn_only or (cross_predicted_churn and not base_predicted_churn)
 
         if base == 0:
             interpretation = "No customers matched the base filter — cannot determine overlap."
         elif not fraud_churn_only:
-            interpretation = f"{overlap} of {base} {base_label} are also {cross_label} ({pct}%)."
-        elif pct >= 50:
+            interpretation = f"{overlap} of {base} {base_label} {cross_verb} {cross_label} ({pct}%)."
+        elif pct >= insights.HIGH_OVERLAP_PCT:
             interpretation = (
                 f"{overlap} of {base} {base_label} are also {cross_label} ({pct}%). "
-                "High overlap — these may be billing disputes rather than actual fraud. "
-                "Review before blocking accounts."
+                "High overlap — fraud flags and churn risk largely hit the same customers, which can "
+                "point to billing disputes rather than actual fraud."
             )
         else:
             interpretation = (
                 f"{overlap} of {base} {base_label} are also {cross_label} ({pct}%). "
-                "Low overlap — fraud and churn affect different customer segments. "
-                "Treat as independent problems; anti-fraud measures will not reduce churn."
+                "Low overlap — fraud and churn affect different customer segments."
             )
 
+        if region_id is not None and base:
+            interpretation = f"In {_REGION_NAMES.get(region_id, f'region {region_id}')}, {interpretation}"
+        involves_fraud = base_has_fraud is not None or cross_has_fraud is not None
+        involves_qoe = any("predicted_qoe_score" in f for f in (base_filters or []))
+        region_name = _REGION_NAMES.get(region_id) if region_id is not None else None
         return {
             "base_count": base,
             "overlap_count": overlap,
             "overlap_pct": pct,
             "interpretation": interpretation,
+            "summary": interpretation,
+            "recommendation": (None if not base
+                               else insights.overlap_recommendation(overlap, pct) if use_overlap
+                               else insights.group_check_recommendation(overlap, list(cross_filters or []),
+                                                                        bool(base_predicted_churn))),
+            "suggestions": ([] if not base
+                            else insights.overlap_suggestions(overlap, pct, involves_fraud,
+                                                              region_name, involves_qoe) if use_overlap
+                            else insights.group_check_suggestions(overlap)),
         }
     except SQLAlchemyError:
         log.exception("Database error in /customers/cross-count")
@@ -269,13 +306,18 @@ def _overall(groups: list[dict]) -> dict:
     customers = sum(int(g["customer_count"]) for g in groups)
     if not customers:
         return {}
+    active = sum(int(g["active_count"] or 0) for g in groups)
     churn = sum(int(g["churn_count"] or 0) for g in groups)
+    churned = sum(int(g["churned_count"] or 0) for g in groups)
     fraud = sum(int(g["fraud_count"] or 0) for g in groups)
     weighted = lambda key: sum(float(g[key] or 0) * int(g["customer_count"]) for g in groups) / customers
     return {
         "customer_count": customers,
+        "active_count": active,
         "churn_count": churn,
-        "churn_rate": round(churn / customers, 4),
+        "churn_rate": round(churn / active, 4) if active else 0.0,
+        "churned_count": churned,
+        "churned_rate": round(churned / customers, 4),
         "fraud_count": fraud,
         "fraud_rate": round(fraud / customers, 4),
         "avg_qoe_score": round(weighted("avg_qoe_score"), 1),
@@ -288,8 +330,14 @@ _REGION_GROUPS_SQL = text("""
                 SELECT
                     c.region_id,
                     COUNT(*)                                                                        AS customer_count,
-                    SUM(CASE WHEN c.predicted_churn THEN 1 ELSE 0 END)                             AS churn_count,
-                    ROUND(AVG(CASE WHEN c.predicted_churn THEN 1.0 ELSE 0.0 END)::numeric, 4)      AS churn_rate,
+                    SUM(CASE WHEN NOT c.has_churned THEN 1 ELSE 0 END)                             AS active_count,
+                    -- churn_count / churn_rate: active customers predicted to churn ("at risk")
+                    SUM(CASE WHEN NOT c.has_churned AND c.predicted_churn THEN 1 ELSE 0 END)       AS churn_count,
+                    ROUND((AVG(CASE WHEN c.predicted_churn THEN 1.0 ELSE 0.0 END)
+                           FILTER (WHERE NOT c.has_churned))::numeric, 4)                           AS churn_rate,
+                    -- customers already lost (actual churn), shown separately from the prediction
+                    SUM(CASE WHEN c.has_churned THEN 1 ELSE 0 END)                                 AS churned_count,
+                    ROUND(AVG(CASE WHEN c.has_churned THEN 1.0 ELSE 0.0 END)::numeric, 4)          AS churned_rate,
                     ROUND(AVG(c.predicted_qoe_score)::numeric, 1)                                  AS avg_qoe_score,
                     ROUND(AVG(c.avg_bill_amount)::numeric, 2)                                      AS avg_bill_amount,
                     ROUND(SUM(CASE WHEN NOT c.has_churned AND COALESCE(c.predicted_churn, false)
@@ -331,7 +379,8 @@ async def customers_grouped():
         def _summary(r: dict, keys: list) -> dict:
             return {k: r[k] for k in keys}
 
-        _churn_keys = ["region_id", "churn_rate", "churn_count", "revenue_at_risk", "avg_qoe_score"]
+        _churn_keys = ["region_id", "churn_rate", "churn_count", "active_count", "churned_rate",
+                       "revenue_at_risk", "avg_qoe_score"]
         _fraud_keys  = ["region_id", "fraud_rate", "fraud_count", "transaction_count"]
         _qoe_keys    = ["region_id", "avg_qoe_score", "churn_rate", "fraud_rate"]
 
@@ -406,7 +455,7 @@ _SEGMENTS = [
      "retention outreach and satisfaction follow-up"),
     ("unpaid_bills", "payment_status = 'Unpaid'", "have unpaid bills", "billing review for disputes or affordability"),
     ("escalated_cases", "escalation_flag", "have escalated support cases", "review of open escalations"),
-    ("poor_qoe", "predicted_qoe_score < 65", "have poor QoE (below 65)", "network check for these customers"),
+    ("poor_qoe", "predicted_qoe_score < 70", "have poor QoE (below 70)", "network check for these customers"),
 ]
 _SEGMENTS_SQL = text(
     "SELECT " + ", ".join(
@@ -470,6 +519,107 @@ def _distinguishing_factors(at_risk: dict, stable: dict) -> list[str]:
     return [label for _, label in sorted(scored, reverse=True)[:_MAX_FACTORS]]
 
 
+_SPREAD_SHARE = 0.35          # top region below this share of the total = risk is spread out
+_MATERIAL_FRAUD_SHARE = 0.10  # mention the fraud overlap only above this share of the region's risk
+_MATERIAL_TOP10_SHARE = 0.30  # mention account concentration only above this share
+_ORDINALS = {1: "1st", 2: "2nd", 3: "3rd"}
+
+
+def _churn_summary(name: str, region: dict, overall: dict, at_risk: int, region_revenue: float,
+                   at_risk_profile: dict, stable_profile: dict, factors: list[str], overlap: dict,
+                   poor_regional_qoe: bool) -> tuple[str, bool, bool, bool]:
+    """Short churn summary: finding, evidence across the three models, ruled-out factors.
+
+    Returns (summary, churn_above_network, fraud_overlap_material, regional_fraud_elevated).
+    """
+    f = lambda d, k: float(d.get(k) or 0)
+    churn, net_churn = f(region, "churn_rate"), float(overall.get("churn_rate") or 0)
+    churn_above = net_churn > 0 and churn >= insights.REGION_CHURN_RATIO * net_churn
+    text = (f"{name}: {at_risk} active customers at risk of churn ({churn:.1%} of active customers vs "
+            f"{net_churn:.1%} overall; ${region_revenue:,.2f}/month).")
+    lost, net_lost = f(region, "churned_rate"), float(overall.get("churned_rate") or 0)
+    if insights.lost_share_high(lost, net_lost):
+        text += f" It has also already lost {lost:.0%} of its customers (vs {net_lost:.0%} overall)."
+
+    # QoE: regional level, and whether it separates at-risk from stable customers.
+    qoe, net_qoe = f(region, "avg_qoe_score"), float(overall.get("avg_qoe_score") or 0)
+    risk_qoe, stable_qoe = f(at_risk_profile, "avg_qoe_score"), f(stable_profile, "avg_qoe_score")
+    comparable = bool(at_risk_profile and stable_profile)
+    qoe_separates = comparable and stable_qoe - risk_qoe >= insights.QOE_GAP
+    if poor_regional_qoe:
+        text += f" Network quality in {name} is poor (QoE {qoe:.1f} vs {net_qoe:.1f} overall)"
+        if not comparable:
+            text += f"; {name} has no stable customers to compare with."
+        elif qoe_separates:
+            text += f", and at-risk customers have lower QoE than stable ones ({risk_qoe:.1f} vs {stable_qoe:.1f})."
+        else:
+            text += (f", but at-risk and stable customers there have similar QoE ({risk_qoe:.1f} vs {stable_qoe:.1f}), "
+                     "so it affects the whole region rather than separating who leaves.")
+    elif qoe_separates:
+        text += f" At-risk customers have lower QoE than stable ones ({risk_qoe:.1f} vs {stable_qoe:.1f})."
+    elif comparable:
+        text += f" Network quality is not a factor (QoE {qoe:.1f})."
+    else:
+        text += f" Network quality is not a factor (QoE {qoe:.1f} vs {net_qoe:.1f} overall)."
+
+    # Fraud: share of at-risk customers flagged, and the region's fraud rate vs the network.
+    share = overlap["customers"] / at_risk if at_risk else 0.0
+    net_fraud, reg_fraud = float(overall.get("fraud_rate") or 0), f(region, "fraud_rate")
+    overlap_material = share >= insights.MATERIAL_OVERLAP_SHARE
+    fraud_elevated = (net_fraud > 0 and reg_fraud >= insights.FRAUD_ELEVATED_RATIO * net_fraud
+                      and int(region.get("fraud_count") or 0) >= insights.MIN_FRAUD_COUNT)
+    if overlap_material:
+        text += (f" Fraud overlaps with churn risk: {overlap['customers']} of the {at_risk} at-risk "
+                 "customers are flagged.")
+    elif fraud_elevated:
+        text += (f" Fraud does not overlap with churn risk ({overlap['customers']} of the {at_risk} at-risk "
+                 f"customers flagged), but {name}'s fraud rate is elevated ({reg_fraud:.1%} vs {net_fraud:.1%}).")
+    else:
+        text += f" Fraud is not a factor ({overlap['customers']} of the {at_risk} at-risk customers flagged)."
+
+    if factors:
+        text += (f" At-risk customers differ mainly on {' and '.join(factors[:2])}"
+                 " — associations, not proven causes.")
+    else:
+        text += " At-risk and stable customers look alike on billing and support."
+    return text, churn_above, overlap_material, fraud_elevated
+
+
+def _revenue_summary(ranking: list[dict], total: float, name: str, at_risk: int, region_revenue: float,
+                     segments: list[dict], overlap: dict, concentration: float) -> str:
+    """Short revenue-risk summary: where the money is and the one group that matters most there.
+
+    The full figures (all segments, fraud overlap, concentration) stay in the response; only
+    material ones are mentioned, so the analyst gets a summary rather than every number.
+    """
+    if not ranking:
+        return "No revenue at risk found."
+    top = ranking[0]
+    others = " and ".join(f"{r['region']} (${r['revenue_at_risk']:,.2f}, {r['share']:.0%})" for r in ranking[1:3])
+    text = (f"Revenue at risk is ${total:,.2f}/month. {top['region']} has the most "
+            f"(${top['revenue_at_risk']:,.2f}, {top['share']:.0%})" + (f", followed by {others}" if others else ""))
+    text += (" — the risk is spread across regions rather than concentrated in one."
+             if top["share"] < _SPREAD_SHARE else ".")
+    if name != top["region"]:
+        rank = next((i for i, r in enumerate(ranking, 1) if r["region"] == name), None)
+        text += f" {name}, as requested, ranks {_ORDINALS.get(rank, f'{rank}th')}."
+
+    focus = max(segments, key=lambda s: s["revenue"], default=None)
+    text += f" In {name}, {at_risk} active customers are predicted to churn (${region_revenue:,.2f}/month)"
+    if focus and region_revenue:
+        group = insights.SEGMENT_SHORT.get(focus["segment"], ("", focus["segment"]))[1]
+        share = focus["revenue"] / region_revenue
+        text += (f"; the largest part comes from the {focus['customers']} with {group}: "
+                 f"${focus['revenue']:,.2f}/month ({share:.0%} of {name}'s revenue at risk).")
+    else:
+        text += "."
+    if region_revenue and overlap["revenue"] / region_revenue >= _MATERIAL_FRAUD_SHARE:
+        text += f" {overlap['customers']} of them are also fraud-flagged (${overlap['revenue']:,.2f}/month)."
+    if concentration >= _MATERIAL_TOP10_SHARE:
+        text += f" The 10 largest accounts alone hold {concentration:.0%} of it."
+    return text + " These groups are associations with churn risk, not proven causes."
+
+
 @app.get("/customers/investigate-churn")
 async def investigate_churn(region_id: int | None = None, rank_by: str = "churn_rate"):
     """One-call churn investigation for a region.
@@ -523,27 +673,6 @@ async def investigate_churn(region_id: int | None = None, rank_by: str = "churn_
         for g in sorted(groups, key=lambda g: -float(g["revenue_at_risk"] or 0))
     ]
 
-    summary = ""
-    if rank_by == "revenue_at_risk":
-        others = ", ".join(f"{r['region']} ${r['revenue_at_risk']:,.2f} ({r['share']:.0%})" for r in ranking[1:3])
-        summary = (f"Revenue at risk: ${total_revenue_at_risk:,.2f}/month in total. {ranking[0]['region']} has the "
-                   f"most, ${ranking[0]['revenue_at_risk']:,.2f} ({ranking[0]['share']:.0%})"
-                   + (f", followed by {others}. " if others else ". "))
-    summary += (
-        f"{name}: churn rate {f(region, 'churn_rate'):.1%} vs {overall.get('churn_rate', 0):.1%} overall; "
-        f"average QoE {f(region, 'avg_qoe_score'):.1f} vs {overall.get('avg_qoe_score', 0):.1f} overall. "
-        f"{at_risk_total} active customers are predicted to churn, "
-        f"${revenue_at_risk:,.2f} of monthly revenue at risk."
-    )
-    if factors:
-        summary += (f" Compared with stable customers in {name}, at-risk customers show: {'; '.join(factors)}."
-                    " These are factors the churn model weighs; they show association with churn risk, not proven cause.")
-    else:
-        summary += f" At-risk and stable customers in {name} look alike; no single factor sets them apart."
-    if poor_regional_qoe:
-        summary += (f" Network quality across {name} is poor (QoE {f(region, 'avg_qoe_score'):.1f}, "
-                    f"below {_POOR_QOE}), which affects all its customers.")
-
     sort_key = "revenue" if rank_by == "revenue_at_risk" else "customers"
     segments = sorted(
         ({"segment": key, "customers": int(segment_counts[key]),
@@ -553,18 +682,27 @@ async def investigate_churn(region_id: int | None = None, rank_by: str = "churn_
          for key, _, desc, step in _SEGMENTS if int(segment_counts[key])),
         key=lambda s: -s[sort_key],
     )
-    actions = [f"{s['customers']} {s['description']} (${s['revenue']:,.2f}/month): {s['next_step']}" for s in segments]
-    if poor_regional_qoe:
-        actions.append(f"investigate network quality across {name}")
-    if actions:
-        summary += f" Where to act (groups can overlap): {'; '.join(actions)}."
-
     overlap = {"customers": int(fraud_overlap["customers"]), "revenue": round(float(fraud_overlap["revenue"]), 2)}
     concentration = round(top10_revenue / revenue_at_risk, 3) if revenue_at_risk else 0.0
+    top_customer = top[0]["customer_id"] if top else None
+
     if rank_by == "revenue_at_risk":
-        summary += (f" {overlap['customers']} of the {at_risk_total} at-risk customers are also fraud-flagged "
-                    f"(${overlap['revenue']:,.2f}/month). The 10 largest at-risk accounts hold {concentration:.0%} "
-                    f"of {name}'s revenue at risk.")
+        summary = _revenue_summary(ranking, total_revenue_at_risk, name, at_risk_total, revenue_at_risk,
+                                   segments, overlap, concentration)
+        next_region = next((r["region"] for r in ranking if r["region"] != name), None)
+        recommendation = insights.revenue_recommendation(
+            name, segments[0] if segments else None, f(region, "avg_qoe_score"), float(overall.get("avg_qoe_score") or 0))
+        suggestions = insights.revenue_suggestions(name, next_region, segments)
+    else:
+        summary, churn_above, overlap_material, fraud_elevated = _churn_summary(
+            name, region, overall, at_risk_total, revenue_at_risk, at_risk_profile, stable_profile,
+            factors, overlap, poor_regional_qoe)
+        recommendation = insights.region_recommendation(
+            name, churn_above, poor_regional_qoe, segments[0] if segments else None,
+            overlap_material, overlap["customers"], fraud_elevated)
+        suggestions = insights.region_suggestions(
+            name, region["region_id"], at_risk_total, poor_regional_qoe, segments, top_customer,
+            overlap_material=overlap_material, fraud_elevated=fraud_elevated)
 
     return {
         "region": {"name": name, **region},
@@ -582,6 +720,103 @@ async def investigate_churn(region_id: int | None = None, rank_by: str = "churn_
         "comparison": {"at_risk": at_risk_profile, "stable": stable_profile,
                        "distinguishing_factors": factors, "poor_regional_qoe": poor_regional_qoe},
         "summary": summary,
+        "recommendation": recommendation,
+        "suggestions": suggestions,
+    }
+
+
+# ── Region priority across churn, QoE and fraud ───────────────────────────────
+# Fraud-flagged customers (latest scored transaction) and how many of them are active and at risk of churn.
+_NETWORK_FRAUD_CHURN_SQL = text("""
+    SELECT COUNT(*) FILTER (WHERE t.predicted_fraud)                                        AS fraud,
+           COUNT(*) FILTER (WHERE t.predicted_fraud AND c.predicted_churn AND NOT c.has_churned) AS fraud_at_risk
+    FROM customers c
+    JOIN (SELECT DISTINCT ON (customer_id) customer_id, predicted_fraud FROM transactions
+          WHERE predicted_fraud IS NOT NULL ORDER BY customer_id, transaction_id DESC) t
+      ON t.customer_id = c.customer_id
+""")
+
+
+def _priority_summary(regions: list[dict], overall: dict, first: dict, network: dict | None,
+                      fraud: dict, fraud_total: int, fraud_at_risk: int) -> str:
+    """Which region to act on first and why, across the three models, in at most three sentences."""
+    f = lambda d, k: float(d.get(k) or 0)
+    net_churn, net_qoe, net_fraud = f(overall, "churn_rate"), f(overall, "avg_qoe_score"), f(overall, "fraud_rate")
+    total_revenue = f(overall, "revenue_at_risk")
+    share = f(first, "revenue_at_risk") / total_revenue if total_revenue else 0.0
+    churn_leader = max(regions, key=lambda r: f(r, "churn_rate"))
+
+    text = (f"{first['name']} needs attention first: it has the most revenue at risk "
+            f"(${f(first, 'revenue_at_risk'):,.2f}/month, {share:.0%} of the total) from "
+            f"{int(first['churn_count'])} active customers at risk of churn ({f(first, 'churn_rate'):.1%} vs "
+            f"{net_churn:.1%} overall).")
+    if churn_leader is not first:
+        text += (f" {churn_leader['name']} has the highest churn rate ({f(churn_leader, 'churn_rate'):.1%}) but less "
+                 "revenue at risk.")
+
+    if network:
+        lost, net_lost = f(network, "churned_rate"), f(overall, "churned_rate")
+        who = f"{first['name']} also has" if network is first else f"{network['name']} has"
+        text += f" {who} poor network quality (QoE {f(network, 'avg_qoe_score'):.1f} vs {net_qoe:.1f} overall)"
+        if insights.lost_share_high(lost, net_lost):
+            text += f" and has already lost {lost:.0%} of its customers (vs {net_lost:.0%} overall)"
+        text += "."
+    else:
+        worst = min(regions, key=lambda r: f(r, "avg_qoe_score"))
+        text += f" Network quality is not a regional issue (lowest: {worst['name']} at {f(worst, 'avg_qoe_score'):.1f})."
+
+    text += (f" Fraud is highest in {fraud['name']} ({f(fraud, 'fraud_rate'):.1%} vs {net_fraud:.1%} overall, "
+             f"{int(fraud['fraud_count'])} cases); only {fraud_at_risk} of the {fraud_total} fraud-flagged customers "
+             "are also at risk of churn, so fraud is a separate track.")
+    return text
+
+
+@app.get("/regions/priority")
+async def prioritize_regions():
+    """Which region needs attention first, across churn (active customers at risk and revenue),
+    network quality (QoE, customers already lost) and fraud — stored predictions only.
+
+    Rule: act first where the most revenue is at risk among regions whose churn rate is at or above
+    the network; a region with poor QoE (below the regional threshold) gets a network review; the
+    highest fraud rate is a separate track because fraud and churn barely overlap.
+    """
+    try:
+        async with SessionLocal() as session:
+            groups = await _region_groups(session)
+            fc = (await session.execute(_NETWORK_FRAUD_CHURN_SQL)).mappings().one()
+    except SQLAlchemyError:
+        log.exception("Database error in /regions/priority")
+        raise HTTPException(status_code=500, detail="Database error")
+    if not groups:
+        raise HTTPException(status_code=404, detail="No scored customers found")
+
+    overall = _overall(groups)
+    f = lambda d, k: float(d.get(k) or 0)
+    regions = [{"name": _REGION_NAMES.get(g["region_id"], f"region {g['region_id']}"), **g} for g in groups]
+    net_churn = f(overall, "churn_rate")
+    candidates = [r for r in regions if f(r, "churn_rate") >= net_churn] or regions
+    first = max(candidates, key=lambda r: f(r, "revenue_at_risk"))
+    worst_qoe = min(regions, key=lambda r: f(r, "avg_qoe_score"))
+    network = worst_qoe if f(worst_qoe, "avg_qoe_score") < insights.POOR_QOE_REGION else None
+    fraud = max(regions, key=lambda r: f(r, "fraud_rate"))
+    fraud_total, fraud_at_risk = int(fc["fraud"] or 0), int(fc["fraud_at_risk"] or 0)
+
+    summary = _priority_summary(regions, overall, first, network, fraud, fraud_total, fraud_at_risk)
+    keys = ("name", "region_id", "active_count", "churn_count", "churn_rate", "revenue_at_risk", "churned_rate",
+            "avg_qoe_score", "fraud_rate", "fraud_count")
+    return {
+        "regions": [{k: r.get(k) for k in keys} for r in regions],
+        "overall": overall,
+        "first": first["name"],
+        "network_review": network["name"] if network else None,
+        "highest_fraud": fraud["name"],
+        "fraud_flagged": fraud_total,
+        "fraud_flagged_at_risk": fraud_at_risk,
+        "summary": summary,
+        "recommendation": insights.priority_recommendation(first["name"], network["name"] if network else None,
+                                                           fraud["name"]),
+        "suggestions": insights.priority_suggestions(first["name"], network["name"] if network else None,
+                                                     fraud["name"]),
     }
 
 
@@ -634,16 +869,88 @@ def _num(value) -> float | None:
     return None if value is None else round(float(value), 2)
 
 
+# ── Fraud evidence: the fraud model's inputs on the latest transaction ────────
+# (column, label, format, minimum ratio vs the typical unflagged transaction). Only inputs that
+# can be "unusually high" are ranked; PIN use, prepaid plan and the customer's own averages barely
+# separate flagged from unflagged transactions in this data, so they are not presented as signals.
+_FRAUD_AMOUNTS = [
+    ("data_usage", "data usage", "{:,.0f}", 1.5),
+    ("call_duration", "call duration", "{:,.1f}", 1.5),
+    ("cost", "transaction cost", "${:,.2f}", 1.5),
+    ("sms_count", "SMS count", "{:,.0f}", 1.5),
+    ("cellular_location_distance", "distance from usual location", "{:,.1f}", 2.0),
+]
+# (column, label): yes/no inputs that count as a signal when present and rare among unflagged transactions.
+_FRAUD_FLAGS = [("roaming_indicator", "roaming"), ("mobile_wallet_use", "mobile wallet payment")]
+_RARE_FLAG_RATE = 0.5
+_LATEST_TXN = ("SELECT DISTINCT ON (customer_id) * FROM transactions WHERE predicted_fraud IS NOT NULL "
+               "ORDER BY customer_id, transaction_id DESC")
+_CUSTOMER_TXN_SQL = text("SELECT * FROM transactions WHERE customer_id = :cid AND predicted_fraud IS NOT NULL "
+                         "ORDER BY transaction_id DESC LIMIT 1")
+_CLEAN_TXN_SQL = text(
+    "SELECT " + ", ".join(f"AVG({col}) AS {col}" for col, *_ in _FRAUD_AMOUNTS)
+    + ", " + ", ".join(f"AVG({col}::float) AS {col}" for col, _ in _FRAUD_FLAGS)
+    + f" FROM ({_LATEST_TXN}) t WHERE NOT predicted_fraud"
+)
+
+
+def _fraud_signals(txn: dict, clean: dict) -> list[str]:
+    """Up to three fraud-model inputs on the latest transaction that are unusual compared with the
+    typical unflagged transaction, strongest first."""
+    scored: list[tuple[float, str]] = []
+    for col, label, fmt, min_ratio in _FRAUD_AMOUNTS:
+        value, typical = txn.get(col), clean.get(col)
+        if value is not None and typical and float(value) >= min_ratio * float(typical):
+            scored.append((float(value) / float(typical),
+                           f"{label} {fmt.format(float(value))} vs {fmt.format(float(typical))} typical"))
+    for col, label in _FRAUD_FLAGS:
+        rate = clean.get(col)
+        if txn.get(col) and rate is not None and float(rate) < _RARE_FLAG_RATE:
+            scored.append((min(4.0, 0.5 / max(float(rate), 0.01)),
+                           f"{label} (only {float(rate):.0%} of unflagged transactions)"))
+    return [label for _, label in sorted(scored, key=lambda s: -s[0])[:_MAX_FACTORS]]
+
+
+def _area_figures(area: str, areas: dict) -> str:
+    """'Billing figures (customer vs stable average): average bill $98.50 vs $95.10; …' for one area."""
+    parts = []
+    for item in areas[area]:
+        if "stable_avg" in item:
+            if item["customer"] is None:
+                continue
+            fmt = next(f for a, col, _, _, f, _ in _CMP_METRICS if col == item["metric"])
+            stable = "n/a" if item["stable_avg"] is None else fmt.format(item["stable_avg"])
+            parts.append(f"{item['label']} {fmt.format(item['customer'])} vs {stable}")
+        elif item["metric"] == "payment_status":
+            parts.append(f"payment status {item['customer']} ({item['stable_pct_unpaid']:.0f}% of stable "
+                         "customers unpaid)")
+        elif item["metric"] == "escalation_flag":
+            parts.append(f"escalated case {'yes' if item['customer'] else 'no'} ({item['stable_pct_escalated']:.0f}% "
+                         "of stable customers)")
+    name = {"billing": "Billing", "qoe": "Network quality (QoE)", "support": "Support"}[area]
+    return f"{name} figures (customer vs stable average): {'; '.join(parts)}." if parts else ""
+
+
 @app.get("/customers/{customer_id}/compare")
-async def compare_customer(customer_id: str):
+async def compare_customer(customer_id: str, area: str | None = None):
     """One customer's billing, QoE and support values next to stable customers in the same
-    region and the network average, with the biggest gaps ranked first (stored data only)."""
+    region and the network average, with the biggest gaps ranked first (stored data only).
+    For a fraud-flagged customer, also the fraud model's inputs on the latest transaction that
+    are unusual compared with unflagged transactions. ``area`` (billing, qoe or support) adds
+    that area's full figures to the summary."""
+    if area is not None and area not in _AREA_NAMES:
+        raise HTTPException(status_code=422, detail="area must be one of: billing, qoe, support")
+    requested_area = area   # 'area' is reused as the loop variable over _CMP_METRICS below
     try:
         async with SessionLocal() as session:
             cust = (await session.execute(_CUSTOMER_CMP_SQL, {"cid": customer_id})).mappings().first()
             if cust is None:
                 raise HTTPException(status_code=404, detail=f"Unknown customer {customer_id}")
             bench = (await session.execute(_BENCHMARK_SQL, {"r": cust["region_id"]})).mappings().one()
+            txn = clean = None
+            if cust["predicted_fraud"]:
+                txn = (await session.execute(_CUSTOMER_TXN_SQL, {"cid": customer_id})).mappings().first()
+                clean = (await session.execute(_CLEAN_TXN_SQL)).mappings().one()
     except SQLAlchemyError:
         log.exception("Database error in /customers/{id}/compare")
         raise HTTPException(status_code=500, detail="Database error")
@@ -684,16 +991,42 @@ async def compare_customer(customer_id: str):
     prob = cust["churn_probability"]
     status = "already left" if cust["has_churned"] else (
         "predicted to churn" if cust["predicted_churn"] else "predicted to stay")
-    summary = f"{customer_id} ({region}, {status}"
-    summary += f", churn probability {float(prob):.1%})" if prob is not None else ")"
-    summary += (f": compared with stable {region} customers, stands out on {'; '.join(stands_out)}." if stands_out
-                else f": no clear differences from stable {region} customers.")
-    if in_line:
-        summary += f" In line with them on {', '.join(in_line)}."
+    header = f"{customer_id} ({region}, {status}"
+    header += f", churn probability {float(prob):.1%}" if prob is not None else ""
+    header += ", fraud-flagged)" if cust["predicted_fraud"] else ")"
+
+    fraud_signals = _fraud_signals(dict(txn), dict(clean)) if txn and clean else []
+    fraud_text = ""
     if cust["predicted_fraud"]:
-        summary += " The fraud model flags this customer's latest transaction."
+        fraud_text = (f" The fraud model flags the latest transaction, which is unusual on {'; '.join(fraud_signals)} — "
+                      "signals the model weighs, not proof of fraud." if fraud_signals
+                      else " The fraud model flags the latest transaction, though no single input stands out "
+                           "from unflagged transactions.")
+
+    churn_text = (f" Compared with stable {region} customers, stands out on {'; '.join(stands_out)}." if stands_out
+                  else f" No clear differences from stable {region} customers.")
+    if in_line:
+        churn_text += f" In line with them on {', '.join(in_line)}."
     if stands_out:
-        summary += " These are associations to check, not proven causes."
+        churn_text += " These are associations to check, not proven causes."
+
+    # Fraud evidence first for a flagged customer (that is usually the question), then the churn comparison.
+    summary = header + ":" + fraud_text + churn_text
+    if requested_area:
+        figures = _area_figures(requested_area, areas)
+        if figures:
+            summary += " " + figures
+
+    qoe = cust["predicted_qoe_score"]
+    churn_high, fraud, poor_qoe = insights.customer_state(
+        None if prob is None else float(prob), cust["predicted_churn"], bool(cust["predicted_fraud"]),
+        None if qoe is None else float(qoe))
+    top_factor = stands_out[0] if stands_out else None
+    recommendation = (insights.customer_recommendation(churn_high, fraud, poor_qoe, top_factor, fraud_signals)
+                      if not cust["has_churned"] else "No action: this customer has already left.")
+    suggestions = insights.customer_suggestions(
+        customer_id, region, churn_high and not cust["has_churned"], fraud, poor_qoe,
+        insights.segment_for_factor(top_factor), top_factor)
 
     return {
         "customer": {
@@ -705,7 +1038,10 @@ async def compare_customer(customer_id: str):
         "areas": areas,
         "stands_out": stands_out,
         "stands_out_areas": sorted(flagged_areas),
+        "fraud_signals": fraud_signals,
         "summary": summary,
+        "recommendation": recommendation,
+        "suggestions": suggestions,
     }
 
 
