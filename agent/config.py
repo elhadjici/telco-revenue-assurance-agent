@@ -83,8 +83,10 @@ only for other profile fields.
 LIVE RE-SCORE ("re-score / re-check CUST X live", "current fraud / QoE / churn score of CUST X"): predict_fraud / \
 predict_qoe / predict_churn. For transaction details follow with fetch_transaction_data.
 
-FRAUD OR CLEAN CUSTOMERS (in a region or overall): list_customers(region_id, has_fraud=true or false). has_fraud IS the \
-fraud model's verdict on the latest transaction — report directly, do NOT re-check with predict_fraud.
+FRAUD OR CLEAN CUSTOMERS (in a region or overall): list_customers(region_id, has_fraud=true or false, \
+sort_by="churn_probability", limit=20). has_fraud IS the fraud model's verdict on the latest transaction — \
+report directly, do NOT re-check with predict_fraud. Sorting by churn probability shows the highest-risk \
+fraud-flagged customers first, making the list immediately actionable.
 
 GROUPS BY STORED SCORE ("customers with poor QoE", "active customers likely to churn", "give me / find a customer \
 with poor QoE"): list_customers(has_churned=false, filters=["predicted_qoe_score<70"], sort_by="predicted_qoe_score", limit=1) \
@@ -98,7 +100,9 @@ each time (e.g. has_churned=false, filters=["predicted_qoe_score<70"]). After al
 Do NOT use list_customers — it lists IDs, not counts.
 
 COUNT AND LIST ("how many … and which ones?"): count_customers with the matching filters, then list_customers with the \
-SAME filters and limit=20. State the total count and show up to 20; do NOT page further automatically.
+SAME filters, limit=20, and sort_by matched to the context — churn_probability for churn questions, \
+predicted_qoe_score for QoE questions, avg_bill_amount for revenue questions. \
+State the total count and show up to 20; do NOT page further automatically.
 
 CROSS-METRIC ("are fraud-flagged customers also churning?"): ONE call cross_metric_count(base_has_fraud=true, \
 cross_predicted_churn=true) — or base_filters / cross_filters for other fields. STOP immediately after — \

@@ -131,7 +131,7 @@ def test_long_ranked_list_is_rendered_by_the_runner():
     ])
     events, history = _run(r, "List all at-risk customers in North, ranked.")
     shown = events[1]["content"]
-    assert shown.startswith("Customers 1–149 of 149, ranked by churn probability (highest first):")
+    assert shown.startswith("Found 149 customers by churn risk:")
     assert "1. CUST0000001 — 90.0%" in shown and "149. CUST0000149" in shown
     note = json.loads(next(m for m in history if m["role"] == "tool")["content"])["note_for_assistant"]
     assert "Do NOT list the customers again" in note
@@ -139,19 +139,19 @@ def test_long_ranked_list_is_rendered_by_the_runner():
 
 def test_short_ranked_lists_are_rendered_too():
     text = runner._shown_summary("list_customers", _sorted_page(10, total=149))
-    assert text.startswith("Customers 1–10 of 149")
+    assert text.startswith("Found 149 customers — top 10 by churn risk:")
     assert text.count("\n") == 10 and "10. CUST0000010" in text
 
 
 def test_unsorted_lists_are_rendered_and_empty_lists_left_to_the_model():
     assert runner._shown_summary("list_customers", {"customer_ids": ["C"] * 50, "total": 50}).startswith(
-        "Customers 1–50 of 50:\n1. C")
+        "Found 50 customers:\n1. C")
     assert runner._shown_summary("list_customers", _sorted_page(0, total=0)) == "No customers match the requested filter."
 
 
 def test_second_page_numbering_continues_from_offset():
     text = runner._ranked_list_text(_sorted_page(49, offset=100))
-    assert text.startswith("Customers 101–149 of 149")
+    assert text.startswith("Customers 101–149 of 149 by churn risk:")
     assert "\n101. CUST0000101" in text
 
 
@@ -171,7 +171,7 @@ def test_sentence_relisting_shown_customers_is_dropped():
     events, _ = _run(r, "Top 10 at-risk customers in North?")
     # list_customers shows the complete answer; all model text after it is suppressed.
     assert [e["type"] for e in events] == ["tool_call", "text"]
-    assert events[1]["content"].startswith("Customers 1–10 of 149")
+    assert events[1]["content"].startswith("Found 149 customers — top 10 by churn risk:")
 
 
 def test_ids_not_from_a_shown_list_are_kept():
@@ -403,7 +403,7 @@ def test_customer_ids_seen_in_results_or_asked_by_the_analyst_are_kept():
 
 def test_unsorted_list_is_rendered_with_ids_only():
     text = runner._ranked_list_text({"customer_ids": ["CUST0000001", "CUST0000002"], "total": 2, "offset": 0})
-    assert text == "Customers 1–2 of 2:\n1. CUST0000001\n2. CUST0000002"
+    assert text == "Found 2 customers:\n1. CUST0000001\n2. CUST0000002"
     assert runner._ranked_list_text({"customer_ids": [], "total": 0}) == "No customers match the requested filter."
 
 
