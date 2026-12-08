@@ -220,8 +220,12 @@ async def cross_count_customers(
             cross_parts.append(f"matching {', '.join(cross_filters)}")
         cross_label = " and ".join(cross_parts) or "in the overlap"
 
-        # The fraud-vs-churn business conclusions only make sense for that pairing.
+        # Use overlap semantics (not group-check) when:
+        #   - pure fraud-churn pairing (no filters), OR
+        #   - cross is predicted_churn and base is NOT already a predicted_churn group
+        #     (e.g. QoE-churn: base_filters=["predicted_qoe_score<70"], cross_predicted_churn=True)
         fraud_churn_only = not base_filters and not cross_filters
+        use_overlap = fraud_churn_only or (cross_predicted_churn and not base_predicted_churn)
 
         if base == 0:
             interpretation = "No customers matched the base filter — cannot determine overlap."
@@ -240,11 +244,25 @@ async def cross_count_customers(
                 "Treat as independent problems; anti-fraud measures will not reduce churn."
             )
 
+        if region_id is not None and base:
+            interpretation = f"In {_REGION_NAMES.get(region_id, f'region {region_id}')}, {interpretation}"
+        involves_fraud = base_has_fraud is not None or cross_has_fraud is not None
+        involves_qoe = any("predicted_qoe_score" in f for f in (base_filters or []))
+        region_name = _REGION_NAMES.get(region_id) if region_id is not None else None
         return {
             "base_count": base,
             "overlap_count": overlap,
             "overlap_pct": pct,
             "interpretation": interpretation,
+            "summary": interpretation,
+            "recommendation": (None if not base
+                               else insights.overlap_recommendation(overlap, pct) if use_overlap
+                               else insights.group_check_recommendation(overlap, list(cross_filters or []),
+                                                                        bool(base_predicted_churn))),
+            "suggestions": ([] if not base
+                            else insights.overlap_suggestions(overlap, pct, involves_fraud,
+                                                              region_name, involves_qoe) if use_overlap
+                            else insights.group_check_suggestions(overlap)),
         }
     except SQLAlchemyError:
         log.exception("Database error in /customers/cross-count")
@@ -562,9 +580,22 @@ async def investigate_churn(region_id: int | None = None, rank_by: str = "churn_
     overlap = {"customers": int(fraud_overlap["customers"]), "revenue": round(float(fraud_overlap["revenue"]), 2)}
     concentration = round(top10_revenue / revenue_at_risk, 3) if revenue_at_risk else 0.0
     if rank_by == "revenue_at_risk":
-        summary += (f" {overlap['customers']} of the {at_risk_total} at-risk customers are also fraud-flagged "
-                    f"(${overlap['revenue']:,.2f}/month). The 10 largest at-risk accounts hold {concentration:.0%} "
-                    f"of {name}'s revenue at risk.")
+        summary = _revenue_summary(ranking, total_revenue_at_risk, name, at_risk_total, revenue_at_risk,
+                                   segments, overlap, concentration)
+        next_region = next((r["region"] for r in ranking if r["region"] != name), None)
+        recommendation = insights.revenue_recommendation(
+            name, segments[0] if segments else None, f(region, "avg_qoe_score"), float(overall.get("avg_qoe_score") or 0))
+        suggestions = insights.revenue_suggestions(name, next_region, segments)
+    else:
+        summary, churn_above, overlap_material, fraud_elevated = _churn_summary(
+            name, region, overall, at_risk_total, revenue_at_risk, at_risk_profile, stable_profile,
+            factors, overlap, poor_regional_qoe)
+        recommendation = insights.region_recommendation(
+            name, churn_above, poor_regional_qoe, segments[0] if segments else None,
+            overlap_material, overlap["customers"], fraud_elevated)
+        suggestions = insights.region_suggestions(
+            name, region["region_id"], at_risk_total, poor_regional_qoe, segments, top_customer,
+            overlap_material=overlap_material, fraud_elevated=fraud_elevated)
 
     return {
         "region": {"name": name, **region},
@@ -693,7 +724,25 @@ async def compare_customer(customer_id: str):
     if cust["predicted_fraud"]:
         summary += " The fraud model flags this customer's latest transaction."
     if stands_out:
-        summary += " These are associations to check, not proven causes."
+        churn_text += " These are associations to check, not proven causes."
+
+    # Fraud evidence first for a flagged customer (that is usually the question), then the churn comparison.
+    summary = header + ":" + fraud_text + churn_text
+    if requested_area:
+        figures = _area_figures(requested_area, areas)
+        if figures:
+            summary += " " + figures
+
+    qoe = cust["predicted_qoe_score"]
+    churn_high, fraud, poor_qoe = insights.customer_state(
+        None if prob is None else float(prob), cust["predicted_churn"], bool(cust["predicted_fraud"]),
+        None if qoe is None else float(qoe))
+    top_factor = stands_out[0] if stands_out else None
+    recommendation = (insights.customer_recommendation(churn_high, fraud, poor_qoe, top_factor, fraud_signals)
+                      if not cust["has_churned"] else "No action: this customer has already left.")
+    suggestions = insights.customer_suggestions(
+        customer_id, region, churn_high and not cust["has_churned"], fraud, poor_qoe,
+        insights.segment_for_factor(top_factor), top_factor)
 
     return {
         "customer": {
