@@ -524,4 +524,5 @@ undeploy-app: undeploy-frontend undeploy-scoring undeploy-backend undeploy-ogx-a
 	@:
 
 undeploy-all: undeploy-app undeploy-data-gen undeploy-infra
+	oc delete pod -n $(NAMESPACE) --field-selector=status.phase==Succeeded --ignore-not-found
 	@:
