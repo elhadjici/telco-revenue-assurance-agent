@@ -1,7 +1,6 @@
 export type SseEvent =
   | { type: "text"; content: string }
   | { type: "tool_call"; name: string; arguments: Record<string, unknown>; result: unknown }
-  | { type: "suggestions"; items: string[] }
   | { type: "error"; content: string };
 
 export async function createSession(): Promise<string> {

@@ -45,7 +45,6 @@ async def chat_turn(session_id: str, body: TurnRequest, request: Request):
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
             "X-Accel-Buffering": "no",  # disable nginx buffering
         },
     )

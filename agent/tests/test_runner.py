@@ -17,7 +17,6 @@ def _make_runner():
 
     runner = AgentRunner.__new__(AgentRunner)
     runner._sessions = {}
-    runner._real_ids = {}
     runner._client = MagicMock()
     return runner
 

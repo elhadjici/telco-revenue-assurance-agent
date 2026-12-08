@@ -5,7 +5,7 @@ WORKDIR /opt/app-root/src
 COPY requirements.txt /opt/app-root/src/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY __init__.py db.py filters.py insights.py models.py queries.py main.py /opt/app-root/src/data_fetch_tool/
+COPY __init__.py db.py models.py queries.py main.py /opt/app-root/src/data_fetch_tool/
 
 EXPOSE 8080
 

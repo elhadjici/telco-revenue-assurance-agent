@@ -72,28 +72,6 @@ def list_customers(
         return {"error": str(exc)}
 
 
-def _as_flag(value) -> bool | None:
-    if value is None or isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    return True if text in ("true", "1", "yes") else False if text in ("false", "0", "no") else None
-
-
-def _sane_overlap_flags(base_fraud, base_churn, cross_fraud, cross_churn, has_filters):
-    """Drop the yes/no flags Llama 3.1 8B fills in "just in case", which turn a question into a
-    contradiction (e.g. at-risk AND predicted to stay → always 0):
-    - with group filters (a "check <issue> in <group>" question), `false` flags are filler;
-    - when base and cross set the same flag, keep only the `true` side."""
-    if has_filters:
-        base_fraud, base_churn, cross_fraud, cross_churn = (
-            None if v is False else v for v in (base_fraud, base_churn, cross_fraud, cross_churn))
-    if base_fraud is not None and cross_fraud is not None:
-        base_fraud, cross_fraud = (base_fraud, None) if base_fraud else (None, cross_fraud)
-    if base_churn is not None and cross_churn is not None:
-        base_churn, cross_churn = (base_churn, None) if base_churn else (None, cross_churn)
-    return base_fraud, base_churn, cross_fraud, cross_churn
-
-
 def cross_metric_count(
     base_has_fraud: bool | None = None,
     base_predicted_churn: bool | None = None,
@@ -109,9 +87,6 @@ def cross_metric_count(
         params["base_filters"] = base_filters
     if cross_filters := _as_filter_list(cross_filters):
         params["cross_filters"] = cross_filters
-    base_has_fraud, base_predicted_churn, cross_has_fraud, cross_predicted_churn = _sane_overlap_flags(
-        _as_flag(base_has_fraud), _as_flag(base_predicted_churn), _as_flag(cross_has_fraud),
-        _as_flag(cross_predicted_churn), bool(base_filters or cross_filters))
     if base_has_fraud is not None:
         params["base_has_fraud"] = base_has_fraud
     if base_predicted_churn is not None:
@@ -214,18 +189,6 @@ def predict_qoe(customer_ids: list[str]) -> dict | list:
     return result
 
 
-def prioritize_regions() -> dict:
-    """Which region needs attention first across churn, network quality and fraud."""
-    try:
-        r = httpx.get(f"{_DATA_FETCH_URL}/regions/priority", timeout=_TIMEOUT)
-        r.raise_for_status()
-        return r.json()
-    except httpx.HTTPStatusError as exc:
-        return {"error": f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"}
-    except Exception as exc:
-        return {"error": str(exc)}
-
-
 def investigate_churn(region_id: int | None = None, rank_by: str | None = None) -> dict:
     """One-call churn investigation for a region (default: worst by churn rate or revenue at risk)."""
     params: dict = {}
@@ -243,23 +206,11 @@ def investigate_churn(region_id: int | None = None, rank_by: str | None = None) 
         return {"error": str(exc)}
 
 
-_AREA_WORDS = (("bill", "billing"), ("pay", "billing"), ("qoe", "qoe"), ("network", "qoe"),
-               ("support", "support"), ("satisf", "support"))
-
-
-def _as_area(area: str | None) -> str | None:
-    """Map the model's wording ("bill data", "QoE", "support") to billing / qoe / support; else None."""
-    text = str(area or "").strip().lower()
-    return next((value for word, value in _AREA_WORDS if word in text), None)
-
-
-def compare_customer(customer_id: str, area: str | None = None) -> dict:
-    """One customer's billing, QoE and support values vs stable customers in their region, plus the
-    fraud model's unusual inputs when flagged. ``area`` adds that area's full figures to the summary."""
-    params = {"area": a} if (a := _as_area(area)) else None
+def compare_customer(customer_id: str) -> dict:
+    """One customer's billing, QoE and support values vs stable customers in their region."""
     try:
         r = httpx.get(f"{_DATA_FETCH_URL}/customers/{quote(str(customer_id).strip(), safe='')}/compare",
-                      params=params, timeout=_TIMEOUT)
+                      timeout=_TIMEOUT)
         r.raise_for_status()
         return r.json()
     except httpx.HTTPStatusError as exc:
