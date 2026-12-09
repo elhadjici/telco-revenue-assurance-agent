@@ -198,12 +198,11 @@ The agent scores QoE across all regions, finds the worst performer, then checks 
 
 ### Prerequisites
 
-Before running `deploy-all`, ensure the following are in place:
+Before deploying, ensure the following are in place:
 
-- **CLI tools and login** — `make`, `helm`, `oc`, `envsubst`, `curl`, and Python 3.12 with virtual-environment support are installed, and `oc whoami` returns your cluster username. The deployment creates `.venv` and installs the dataset-upload and KFP dependencies there.
-- **Container images** — pre-built images are published to `quay.io/rh-ai-quickstart`; no extra configuration needed.
-- **Storage class** — know the PVC storage class name available on your cluster (e.g. `gp3-csi`); required by the DSPA pipeline server and object storage (`oc get storageclass` lists them).
-- **LLM access** — either configure a running endpoint with `LLM_URL`, or provide a GPU node and a HuggingFace token with access to the [Llama model](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct) for local deployment. The default `LLM_MODEL_NAME` is `meta-llama/Llama-3.1-8B-Instruct`; set it to the model served by your endpoint when using another supported model.
+- **OCP CLI login** — you are authenticated against the target cluster (`oc whoami` returns your username).
+- **Storage class** — know the PVC storage class name available on your cluster (e.g. `gp3-csi`); required by the DSPA pipeline server and object storage.
+- **HuggingFace token** _(local LLM only)_ — create an access token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) and request access to [meta-llama/Llama-3.1-8B-Instruct](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct).
 
 ## Deploy
 
@@ -222,8 +221,10 @@ The full stack deploys with a single command. Choose the option that matches you
 |-----------|-------------|-------------|
 | `STORAGE_CLASS` | Always | PVC storage class for DSPA and object storage (e.g. `gp3-csi`) |
 | `LLM_URL` | Remote LLM | Base URL of an OpenAI-compatible vLLM endpoint (e.g. `https://my-vllm.apps.cluster/v1`) |
-| `LLM_API_TOKEN` | Remote LLM with auth | Bearer token for the remote endpoint — omit if the endpoint has no auth |
-| `LLM_MODEL_NAME` | Always | HuggingFace model identifier to serve in-cluster (e.g. `meta-llama/Llama-3.1-8B-Instruct`) |
+| `LLM_API_TOKEN` | Optional | **Remote LLM:** bearer token for the endpoint — omit if it has no auth. **Local LLM:** protects the in-cluster vLLM with an API key; stored in Secret `llm-api-token` and shared by vLLM and OGX-AI. Values containing `$` must be supplied via `LLM_API_TOKEN_SECRET` instead |
+| `LLM_API_TOKEN_SECRET` | Optional | Name of an existing Secret with key `LLM_API_TOKEN`, used instead of `LLM_API_TOKEN` so the token never appears on the command line |
+| `LLM_MODEL_NAME` | Optional | **Remote LLM:** the exact model name the endpoint serves, as listed by `<LLM_URL>/models` (default `meta-llama/Llama-3.1-8B-Instruct`). **Local LLM:** the key of a model entry in `deploy/helm/llm-service/values.yaml`, e.g. `llama-3-2-3b-instruct` (default `llama-3-1-8b-instruct`). See the notes under Option A and Option B |
+| `LLM_MODEL_ID` | Local LLM, optional | Overrides the entry's Hugging Face model ID, e.g. `RedHatAI/Llama-3.3-70B-Instruct-quantized.w8a8`. Required for a model not in the chart; such a model gets generic settings (1 GPU, no tool-calling arguments) |
 | `HF_TOKEN` | Local LLM | HuggingFace access token — required to pull gated models |
 
 ### Option A — Remote LLM
@@ -236,10 +237,18 @@ make deploy-all \
   STORAGE_CLASS=gp3-csi \
   LLM_URL=http://llama-3-1-8b-instruct-vllm-showcase.apps.xxx/v1 \
   LLM_API_TOKEN=<token>
-  LLM_MODEL_NAME='meta-llama/Llama-3.1-8B-Instruct'
 ```
 
 > `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication.
+
+**Model name (`LLM_MODEL_NAME`)** — must match, character for character, a model id returned by the endpoint:
+
+```bash
+curl -s <LLM_URL>/models          # add: -H "Authorization: Bearer <token>" if the endpoint needs one
+# {"data":[{"id":"meta-llama/Llama-3.1-8B-Instruct", ...}]}
+```
+
+Omit `LLM_MODEL_NAME` if the endpoint serves `meta-llama/Llama-3.1-8B-Instruct` (the default); otherwise pass the id exactly as listed, e.g. `LLM_MODEL_NAME=mistralai/Mistral-7B-Instruct-v0.3`. A shortened form such as `llama-3-1-8b-instruct` only works if the endpoint itself serves that name — otherwise the deploy succeeds but the AI assistant fails with "model does not exist".
 
 ### Option B — Local LLM (GPU required)
 
@@ -253,11 +262,22 @@ Use this to deploy vLLM in-cluster. A GPU node with at least 1× NVIDIA A10 / A1
 make deploy-all \
   NAMESPACE=telco-local-llm \
   STORAGE_CLASS=gp3-csi \
-  LLM_MODEL_NAME=meta-llama/Llama-3.1-8B-Instruct \
+  LLM_MODEL_NAME=llama-3-1-8b-instruct \
   HF_TOKEN=<token>
 ```
 
 > `deploy-all` automatically deploys vLLM in-cluster when `LLM_URL` is not set, waits for the `InferenceService` to be `Ready`, then proceeds with the rest of the stack.
+
+**Model name (`LLM_MODEL_NAME`)** — use the **key** of a model entry in `deploy/helm/llm-service/values.yaml`. The entry provides the model's Hugging Face id, GPU, memory and tool-calling settings, so you never type the full model name:
+
+```bash
+# list the available keys
+sed -n '/^models:/,/^[^ ]/p' deploy/helm/llm-service/values.yaml | grep -E '^  [a-z0-9.-]+:$'
+```
+
+An unknown key stops the deploy before anything is installed and prints the list of valid keys. A Hugging Face name (e.g. `meta-llama/Llama-3.2-3B-Instruct`) is also accepted for most entries, but not all — for example `meta-llama/Llama-3.3-70B-Instruct` selects `llama-3-3-70b-instruct`, never `llama-3-3-70b-instruct-quantization-fp8` — so prefer the key.
+
+To serve a model that has no entry, pass the key of a similar entry (to reuse its settings) plus the model's Hugging Face id: `LLM_MODEL_NAME=llama-3-1-8b-instruct LLM_MODEL_ID=RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8`.
 
 ### What deploy-all does
 
@@ -265,12 +285,31 @@ The command runs the following phases in order:
 
 | Phase | What happens |
 |-------|-------------|
-| `deploy-infra` | Creates namespace → deploys object storage (S4) + PostgreSQL → uploads datasets → deploys and verifies the KFP pipeline server (DSPA) |
+| `deploy-infra` | Creates namespace → deploys object storage (S4) + pre-seeded PostgreSQL (synthetic customer data generated by the data generator tool and baked into the pgvector image) → uploads datasets to S4 → deploys and verifies the KFP pipeline server (DSPA) |
 | `run-pipelines` | Submits three KFP training pipelines (churn, fraud, QoE) and waits for all to succeed |
 | `maybe-deploy-llm` | Local LLM only: deploys vLLM via `llm-service` Helm chart and waits for `InferenceService` Ready |
 | `deploy-app` | Deploys model serving (KServe), scoring job, data-fetch, predictor, OGX-AI agent, backend, and frontend |
 
 Run serially, with no parallel `-j` setting in the command or `MAKEFLAGS`, so the prerequisite targets execute in order.
+
+### Open the dashboard
+
+```bash
+oc get route frontend -n telco-revenue-assurance-agent -o jsonpath='https://{.spec.host}{"\n"}'
+```
+
+The dashboard and AI assistant require **OpenShift sign-in**: any user who can log in to the cluster can use them. The frontend is the only public entry point; the backend and OGX-AI have no Routes. To turn sign-in off (for example on clusters without OpenShift's built-in OAuth server), deploy the frontend with `--set oauthProxy.enabled=false`.
+
+### Verify the deployment
+
+Check that services and models become ready and the scoring job completes:
+
+```bash
+oc get pods,inferenceservices,jobs -n "$NAMESPACE"
+oc logs job/scoring -n "$NAMESPACE"
+```
+
+If scoring has completed but metrics are missing, see [Scoring job completes but dashboard shows no metrics](#scoring-job-completes-but-dashboard-shows-no-metrics).
 
 ### Optional parameters
 
@@ -280,23 +319,6 @@ Run serially, with no parallel `-j` setting in the command or `MAKEFLAGS`, so th
 | `PGVECTOR_PASSWORD` | `change-me` | Password for the PostgreSQL instance |
 | `S3_ACCESS_KEY` | `s4admin` | S3 access key for aws-compatible-storage |
 | `S3_SECRET_KEY` | `s4secret` | S3 secret key for aws-compatible-storage |
-
-### Verify and open the dashboard
-
-Check that services and models become ready and the scoring job completes:
-
-```bash
-oc get pods,inferenceservices,jobs -n "$NAMESPACE"
-oc logs job/scoring -n "$NAMESPACE"
-```
-
-Print the dashboard URL:
-
-```bash
-oc get route frontend -n "$NAMESPACE" -o jsonpath='https://{.spec.host}{"\n"}'
-```
-
-Open the URL and follow the [usage walkthrough](#usage). If scoring has completed but metrics are missing, see [Scoring job completes but dashboard shows no metrics](#scoring-job-completes-but-dashboard-shows-no-metrics).
 
 ## Optional components
 
