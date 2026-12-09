@@ -101,7 +101,11 @@ oc get route frontend -n "$NAMESPACE" -o jsonpath='https://{.spec.host}{"\n"}'
 
 Open the printed URL in your browser to explore the app.
 
-The screenshots below show the deployed app with synthetic data. Metrics and the highest-risk region depend on the dataset and stored predictions; the figures in [Example Queries](#example-queries) are illustrative.
+### Sign in with OpenShift
+
+The dashboard and AI assistant are protected by the OpenShift authentication portal. If you are not already signed in, opening the dashboard redirects you to the OpenShift login page. Enter your cluster username and password, then select **Log in**. After authentication, you are returned to the dashboard to begin exploring.
+
+The screenshots below show the deployed app with synthetic data, captured on December 9, 2026. Metrics and the highest-risk region depend on the dataset and stored predictions; the figures in [Example Queries](#example-queries) are illustrative.
 
 ### 1. Review the revenue assurance overview
 
@@ -126,7 +130,7 @@ Use the buttons above **Regional risk summary** to change the table's sort order
 - **Fraud** places the highest fraud rate first.
 - **QoE** places the lowest quality score first, surfacing regions with the weakest service quality.
 
-Compare customer counts, churn exposure, fraud rates, and QoE across the same rows to choose a follow-up question. In the captured snapshot, North has the highest churn rate and lowest QoE, while East has the highest fraud rate. This gives the analyst separate starting points for network-quality and billing investigations.
+Compare customer counts, churn exposure, fraud rates, and QoE across the same rows to choose a follow-up question. In the captured snapshot, North has the highest churn rate and lowest QoE, while West has the highest fraud rate. This gives the analyst separate starting points for network-quality and billing investigations.
 
 ### 3. Investigate with the AI assistant
 
@@ -135,9 +139,17 @@ Compare customer counts, churn exposure, fraud rates, and QoE across the same ro
 3. Select **Send**. The assistant displays **Thinking…** while it investigates and shows tool activity, such as **Called query_db**, alongside the conversation.
 4. Read the response, then ask follow-up questions in the same panel to narrow the investigation. Select **Close assistant** to return to the unobstructed dashboard.
 
-![Dashboard with the Revenue assistant showing database tool calls and a response prioritizing North based on churn, revenue at risk, and QoE](docs/images/dashboard-assistant.png)
+![Dashboard with the Revenue assistant showing database tool calls and a response highlighting North's 9.0% churn rate and 68.1 QoE score](docs/images/dashboard-assistant.png)
 
-*A completed response to "Which region needs attention first?" using the deployed dataset.*
+*A completed response to "Which region needs attention first for churn and QoE? Answer in two short sentences." using the deployed dataset.*
+
+#### Continue with a suggested question
+
+Suggested question buttons stay below the conversation, offering quick starting points for the next step in your investigation. Select one to fill the **Question** field, edit it if needed, then select **Send** to continue in the same conversation.
+
+![Revenue assistant with suggested question buttons below a completed investigation response and "What is driving revenue risk?" selected in the question field](docs/images/dashboard-suggested-questions.png)
+
+*Select a suggested question to prepare your next message.*
 
 Try follow-ups such as:
 
