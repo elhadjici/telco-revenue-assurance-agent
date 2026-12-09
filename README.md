@@ -61,19 +61,22 @@ flowchart TB
 | **Scoring Job** | One-off batch job that runs churn, fraud, and QoE predictions for all customers and writes scores back to PostgreSQL |
 | **KServe Models** | LightGBM (churn), ONNX (fraud/RAFM), ONNX (QoE) |
 
-**Agent tools** called by the ReAct loop:
+**Agent tools** called by the ReAct loop (12 total):
 
 | Tool | Category | Purpose |
 |---|---|---|
-| `query_db` | Data | Grouped customer query with churn/fraud/region filters |
-| `count_customers` | Data | Count customers matching a single condition |
-| `cross_metric_count` | Data | Count customers matching two cross-metric conditions |
-| `list_customers` | Data | List individual customers with filters |
-| `fetch_customer_data` | Data | Full profile for a specific customer |
-| `fetch_transaction_data` | Data | Transaction records for a specific customer |
-| `predict_churn` | Prediction | Churn risk score via KServe |
-| `predict_fraud` | Prediction | Fraud flag via KServe |
-| `predict_qoe` | Prediction | QoE score via KServe |
+| `query_db` | Regional overview | Aggregated stats per region (churn rate, fraud rate, QoE, revenue at risk) — no params |
+| `prioritize_regions` | Regional overview | Ranks all 4 regions by urgency across churn + fraud + QoE — no params |
+| `investigate_churn` | Regional overview | Deep churn drill-down for one region — segments, distinguishing factors, revenue ranking |
+| `count_customers` | Customer lists | Exact count matching filters (fraud, churn, region, payment status, etc.) |
+| `list_customers` | Customer lists | Customer IDs matching filters, sorted worst-first (up to 200/page) |
+| `cross_metric_count` | Customer lists | Overlap between two populations (e.g. fraud-flagged customers also at churn risk) |
+| `compare_customer` | Single-customer | Full profile for one customer vs stable peers — billing, QoE, support, fraud signals |
+| `fetch_customer_data` | Single-customer | Raw profile fields (fallback for fields not covered by `compare_customer`) |
+| `fetch_transaction_data` | Single-customer | Transaction history for one or more customers |
+| `predict_churn` | Live scoring | Live churn model → label + probability (called only for a named customer; groups use stored predictions) |
+| `predict_fraud` | Live scoring | Live fraud model → label + verdict on latest transaction (same condition) |
+| `predict_qoe` | Live scoring | Live QoE model → class (Poor / Fair / Good) (same condition) |
 
 ### AI/ML workflow
 
