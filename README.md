@@ -4,19 +4,19 @@ Detect churn risk, billing fraud, and network QoE issues using a conversational 
 
 ## Table of Contents
 
-- [Description](#description)
+- [Detailed Description](#description)
 - [Architecture](#architecture)
   - [AI/ML workflow](#aiml-workflow)
-- [Usage](#usage)
 - [Example Queries](#example-queries)
 - [Requirements](#requirements)
 - [Deploy](#deploy)
+  - [Usage](#usage)
 - [Optional components](#optional-components)
 - [Delete](#delete)
 - [Troubleshooting](#troubleshooting)
 - [Tags](#tags)
 
-## Description
+## Detailed Description
 
 This AI quickstart shows how a telecom revenue assurance team can use a conversational AI agent to investigate customer churn risk, billing fraud, and network Quality of Experience (QoE) across customer segments in real time. Rather than running manual SQL queries or switching between dashboards, an analyst asks the agent in plain language and receives model-backed insights in seconds — with the agent deciding autonomously which tools and models to call.
 
@@ -26,7 +26,7 @@ A React dashboard gives analysts a high-level regional risk summary and surfaces
 
 At deployment, a scoring job pre-computes churn, fraud, and QoE predictions for all customers and writes them to the database. The dashboard reads these stored scores to display summary metrics — churn rate, fraud count, and average QoE by region — without hitting the models at runtime. The agent operates on-demand, filtering, slicing, and cross-referencing the same model APIs to answer analyst follow-up questions in real time.
 
-## Architecture
+### Architecture Diagrams
 
 ```mermaid
 flowchart TB
@@ -61,12 +61,12 @@ flowchart TB
 | **Scoring Job** | One-off batch job that runs churn, fraud, and QoE predictions for all customers and writes scores back to PostgreSQL |
 | **KServe Models** | LightGBM (churn), ONNX (fraud/RAFM), ONNX (QoE) |
 
-**Agent tools** called by the ReAct loop (12 total):
+**Agent tools** called by the ReAct loop:
 
 | Tool | Category | Purpose |
 |---|---|---|
-| `query_db` | Regional overview | Aggregated stats per region (churn rate, fraud rate, QoE, revenue at risk) — no params |
-| `prioritize_regions` | Regional overview | Ranks all 4 regions by urgency across churn + fraud + QoE — no params |
+| `query_db` | Regional overview | Aggregated stats per region (churn rate, fraud rate, QoE, revenue at risk) |
+| `prioritize_regions` | Regional overview | Ranks all 4 regions by urgency across churn + fraud + QoE |
 | `investigate_churn` | Regional overview | Deep churn drill-down for one region — segments, distinguishing factors, revenue ranking |
 | `count_customers` | Customer lists | Exact count matching filters (fraud, churn, region, payment status, etc.) |
 | `list_customers` | Customer lists | Customer IDs matching filters, sorted worst-first (up to 200/page) |
@@ -75,89 +75,14 @@ flowchart TB
 | `fetch_customer_data` | Single-customer | Raw profile fields (fallback for fields not covered by `compare_customer`) |
 | `fetch_transaction_data` | Single-customer | Transaction history for one or more customers |
 | `predict_churn` | Live scoring | Live churn model → label + probability (called only for a named customer; groups use stored predictions) |
-| `predict_fraud` | Live scoring | Live fraud model → label + verdict on latest transaction (same condition) |
-| `predict_qoe` | Live scoring | Live QoE model → class (Poor / Fair / Good) (same condition) |
+| `predict_fraud` | Live scoring | Live fraud model → label + verdict on latest transaction |
+| `predict_qoe` | Live scoring | Live QoE model → class (Poor / Fair / Good) |
 
 ### AI/ML workflow
 
 Datasets are pulled from Hugging Face and uploaded to S4 (`aws-compatible-storage`), the in-cluster S3-compatible store. Three Kubeflow Pipelines v2 runs (churn, fraud/RAFM, QoE) read from S4, train their models, and write the artifacts back under `models/churn/1/`, `models/fraud/1/`, and `models/starlink-qoe/1/`. KServe loads each artifact at startup; the predictor tool and scoring job call the resulting inference endpoints over HTTP. S4 also supplies the DSPA pipeline server and KServe with credentials through `dashboard-dspa-secret` and `my-data-connection`.
 
 Customer records, transactions, and prediction scores remain in PostgreSQL. S4 holds the datasets and artifacts used to train and serve the models.
-
-## Usage
-
-After completing the [deployment steps](#deploy), find the dashboard endpoint with the OpenShift CLI:
-
-```bash
-NAMESPACE="${NAMESPACE:-$(oc project -q)}"
-oc get routes -n "$NAMESPACE"
-```
-
-Print the dashboard URL:
-
-```bash
-oc get route frontend -n "$NAMESPACE" -o jsonpath='https://{.spec.host}{"\n"}'
-```
-
-Open the printed URL in your browser to explore the app.
-
-### Sign in with OpenShift
-
-The dashboard and AI assistant are protected by the OpenShift authentication portal. If you are not already signed in, opening the dashboard redirects you to the OpenShift login page. Enter your cluster username and password, then select **Log in**. After authentication, you are returned to the dashboard to begin exploring.
-
-The screenshots below show the deployed app with synthetic data, captured on December 9, 2026. Metrics and the highest-risk region depend on the dataset and stored predictions; the figures in [Example Queries](#example-queries) are illustrative.
-
-### 1. Review the revenue assurance overview
-
-Start with the summary cards to understand the current exposure:
-
-- **Revenue at risk** shows customer billing exposed to churn.
-- **Churn rate** shows the percentage and count of customers predicted to churn.
-- **Fraud cases** shows the flagged count and percentage of transactions.
-- **Avg QoE score** summarizes quality of experience on a 0–100 scale, where higher scores indicate better service quality.
-
-The **Quality of experience** panel breaks customer sessions into Good, Fair, and Poor groups. The **Highest churn region** card highlights the region to investigate, including its churn rate, customers at risk, average QoE, and season.
-
-![Dashboard overview showing the regional risk summary, revenue and risk metrics, QoE distribution, and North as the highest-churn region](docs/images/dashboard-overview.png)
-
-*Dashboard overview with pre-computed predictions for 10,000 synthetic customers.*
-
-### 2. Compare regional risks
-
-Use the buttons above **Regional risk summary** to change the table's sort order:
-
-- **Churn** places the highest churn rate first (the default view).
-- **Fraud** places the highest fraud rate first.
-- **QoE** places the lowest quality score first, surfacing regions with the weakest service quality.
-
-Compare customer counts, churn exposure, fraud rates, and QoE across the same rows to choose a follow-up question. In the captured snapshot, North has the highest churn rate and lowest QoE, while West has the highest fraud rate. This gives the analyst separate starting points for network-quality and billing investigations.
-
-### 3. Investigate with the AI assistant
-
-1. Select **Ask AI** in the bottom-right corner to open the **Revenue assistant** panel.
-2. Choose a suggested question, such as **Which region needs attention first?**, to fill the question field, or type your own question.
-3. Select **Send**. The assistant displays **Thinking…** while it investigates and shows tool activity, such as **Called query_db**, alongside the conversation.
-4. Read the response, then ask follow-up questions in the same panel to narrow the investigation. Select **Close assistant** to return to the unobstructed dashboard.
-
-![Dashboard with the Revenue assistant showing database tool calls and a response highlighting North's 9.0% churn rate and 68.1 QoE score](docs/images/dashboard-assistant.png)
-
-*A completed response to "Which region needs attention first for churn and QoE? Answer in two short sentences." using the deployed dataset.*
-
-#### Continue with a suggested question
-
-Suggested question buttons stay below the conversation, offering quick starting points for the next step in your investigation. Select one to fill the **Question** field, edit it if needed, then select **Send** to continue in the same conversation.
-
-![Revenue assistant with suggested question buttons below a completed investigation response and "What is driving revenue risk?" selected in the question field](docs/images/dashboard-suggested-questions.png)
-
-*Select a suggested question to prepare your next message.*
-
-Try follow-ups such as:
-
-- "Why is churn high in North?" — substitute the region highlighted in your dashboard.
-- "Are fraud-flagged customers also churning?"
-- "Which customers in North are at risk of churning?"
-
-Use the findings to decide which coverage, retention, or billing investigation to pursue. The agent recommends actions; it does not apply retention offers or block accounts. Dashboard metrics come from stored scoring results, while the assistant can query the data and invoke prediction tools on demand.
 
 ## Example Queries
 
@@ -183,7 +108,7 @@ The agent scores QoE across all regions, finds the worst performer, then checks 
 
 ## Requirements
 
-### Hardware
+### Hardware Requirements
 
 | Node Type | Qty | vCPU | Memory |
 |---|---|---|---|
@@ -193,7 +118,7 @@ The agent scores QoE across all regions, finds the worst performer, then checks 
 
 > **GPU note:** A GPU node is required only for local LLM deployment. Without one, use Option A (remote LLM) and point the stack at an existing OpenAI-compatible vLLM endpoint.
 
-### Software
+### Software Requirements
 
 | Software | Tested version |
 |---|---|
@@ -250,8 +175,9 @@ Use this when you have an existing OpenAI-compatible vLLM endpoint (no GPU node 
 make deploy-all \
   NAMESPACE=telco-revenue-assurance-agent \
   STORAGE_CLASS=gp3-csi \
-  LLM_URL=http://llama-3-1-8b-instruct-vllm-showcase.apps.xxx/v1 \
-  LLM_API_TOKEN=<token>
+  LLM_URL=<"url for your remote model">/v1 \
+  LLM_API_TOKEN=<"token"> \
+  LLM_MODEL_NAME=<"remote model_name">
 ```
 
 > `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication.
@@ -335,6 +261,81 @@ If scoring has completed but metrics are missing, see [Scoring job completes but
 | `S3_ACCESS_KEY` | `s4admin` | S3 access key for aws-compatible-storage |
 | `S3_SECRET_KEY` | `s4secret` | S3 secret key for aws-compatible-storage |
 
+### Usage
+
+After completing the deployment steps, find the dashboard endpoint with the OpenShift CLI:
+
+```bash
+NAMESPACE="${NAMESPACE:-$(oc project -q)}"
+oc get routes -n "$NAMESPACE"
+```
+
+Print the dashboard URL:
+
+```bash
+oc get route frontend -n "$NAMESPACE" -o jsonpath='https://{.spec.host}{"\n"}'
+```
+
+Open the printed URL in your browser to explore the app.
+
+#### Sign in with OpenShift
+
+The dashboard and AI assistant are protected by the OpenShift authentication portal. If you are not already signed in, opening the dashboard redirects you to the OpenShift login page. Enter your cluster username and password, then select **Log in**. After authentication, you are returned to the dashboard to begin exploring.
+
+The screenshots below show the deployed app with synthetic data, captured on December 9, 2026. Metrics and the highest-risk region depend on the dataset and stored predictions; the figures in [Example Queries](#example-queries) are illustrative.
+
+#### 1. Review the revenue assurance overview
+
+Start with the summary cards to understand the current exposure:
+
+- **Revenue at risk** shows customer billing exposed to churn.
+- **Churn rate** shows the percentage and count of customers predicted to churn.
+- **Fraud cases** shows the flagged count and percentage of transactions.
+- **Avg QoE score** summarizes quality of experience on a 0–100 scale, where higher scores indicate better service quality.
+
+The **Quality of experience** panel breaks customer sessions into Good, Fair, and Poor groups. The **Highest churn region** card highlights the region to investigate, including its churn rate, customers at risk, average QoE, and season.
+
+![Dashboard overview showing the regional risk summary, revenue and risk metrics, QoE distribution, and North as the highest-churn region](docs/images/dashboard-overview.png)
+
+*Dashboard overview with pre-computed predictions for 10,000 synthetic customers.*
+
+#### 2. Compare regional risks
+
+Use the buttons above **Regional risk summary** to change the table's sort order:
+
+- **Churn** places the highest churn rate first (the default view).
+- **Fraud** places the highest fraud rate first.
+- **QoE** places the lowest quality score first, surfacing regions with the weakest service quality.
+
+Compare customer counts, churn exposure, fraud rates, and QoE across the same rows to choose a follow-up question. In the captured snapshot, North has the highest churn rate and lowest QoE, while West has the highest fraud rate. This gives the analyst separate starting points for network-quality and billing investigations.
+
+#### 3. Investigate with the AI assistant
+
+1. Select **Ask AI** in the bottom-right corner to open the **Revenue assistant** panel.
+2. Choose a suggested question, such as **Which region needs attention first?**, to fill the question field, or type your own question.
+3. Select **Send**. The assistant displays **Thinking…** while it investigates and shows tool activity, such as **Called query_db**, alongside the conversation.
+4. Read the response, then ask follow-up questions in the same panel to narrow the investigation. Select **Close assistant** to return to the unobstructed dashboard.
+
+![Dashboard with the Revenue assistant showing database tool calls and a response highlighting North's 9.0% churn rate and 68.1 QoE score](docs/images/dashboard-assistant.png)
+
+*A completed response to "Which region needs attention first for churn and QoE? Answer in two short sentences." using the deployed dataset.*
+
+##### Continue with a suggested question
+
+Suggested question buttons stay below the conversation, offering quick starting points for the next step in your investigation. Select one to fill the **Question** field, edit it if needed, then select **Send** to continue in the same conversation.
+
+![Revenue assistant with suggested question buttons below a completed investigation response and "What is driving revenue risk?" selected in the question field](docs/images/dashboard-suggested-questions.png)
+
+*Select a suggested question to prepare your next message.*
+
+Try follow-ups such as:
+
+- "Why is churn high in North?" — substitute the region highlighted in your dashboard.
+- "Are fraud-flagged customers also churning?"
+- "Which customers in North are at risk of churning?"
+
+Use the findings to decide which coverage, retention, or billing investigation to pursue. The agent recommends actions; it does not apply retention offers or block accounts. Dashboard metrics come from stored scoring results, while the assistant can query the data and invoke prediction tools on demand.
+
 ## Optional components
 
 ### Data Generator
@@ -347,7 +348,7 @@ The `data-generator/` directory contains a standalone Kubernetes Job that genera
 
 **How it works:** the Job connects to the PostgreSQL instance, drops and recreates the schema, then inserts a configurable number of customers (`NUM_CUSTOMERS`, default 10,000) along with associated CDRs, invoices, and QoE measurements. Each customer is assigned a randomised risk profile that drives the churn, fraud, and QoE scores the ML pipelines are trained against.
 
-## Delete
+### Delete
 
 The root `undeploy-all` target removes the application, S4, and the local LLM, and deletes **all PVCs in `$NAMESPACE`**. This removes persisted database and S4 data in the default configuration; the namespace itself is retained.
 
