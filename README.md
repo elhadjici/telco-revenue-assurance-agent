@@ -120,7 +120,7 @@ The agent scores QoE across all regions, finds the worst performer, then checks 
 
 ### Software Requirements
 
-| Software | Tested version |
+| Software | Version / requirement |
 |---|---|
 | Red Hat OpenShift Container Platform | 4.22 (stable-4.22) |
 | Red Hat OpenShift AI | 3.4.2 |
@@ -128,6 +128,7 @@ The agent scores QoE across all regions, finds the worst performer, then checks 
 | KServe | 0.17.0 |
 | Helm | 3.14+ |
 | `oc` CLI | 4.22 |
+| Python | 3.12 |
 
 ### Permissions
 
