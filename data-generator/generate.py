@@ -121,53 +121,6 @@ CREATE TABLE IF NOT EXISTS transactions (
 );
 """
 
-# ── Per-region demo profiles ──────────────────────────────────────────────────
-# Controls how each region is populated and what story it tells.
-# Tune qoe_max_quantile after a --dry-run if region avg QoE values don't straddle
-# the POOR_QOE_REGION=70 threshold as expected.
-REGION_PROFILES = {
-    0: {  # North — fraud + churn hub  (Edge 2: fraud-churn link)
-        "name": "North",
-        "churn_weight": 2.5,            # 2.5× more likely to get has_churned=True customers
-        "qoe_max_quantile": 0.90,       # good QoE: draw from bottom 90% of region readings
-        "qoe_latency_shift_ms": -6,     # 6 ms better latency vs raw Starlink reading
-        "qoe_download_shift_mbps": 8,   # 8 Mbps more download bandwidth
-        "satisfaction_shift": -0.8,     # billing-dispute dissatisfaction (independent of QoE)
-        "support_shift": 1.2,           # more support contacts
-        "fraud_churn_bias": 4.0,        # fraud transactions concentrated on highest-risk customers
-    },
-    1: {  # East — QoE + churn hub  (Edge 1: QoE-churn link, worst overall)
-        "name": "East",
-        "churn_weight": 3.0,            # 3× more likely to get has_churned=True customers
-        "qoe_max_quantile": 0.30,       # very poor QoE: bottom 30% of region readings
-        "qoe_latency_shift_ms": 0,      # no improvement — keep latency bad
-        "qoe_download_shift_mbps": 0,   # no improvement — keep bandwidth bad
-        "satisfaction_shift": -1.5,     # network-driven low satisfaction
-        "support_shift": 2.5,           # many support contacts from network complaints
-        "fraud_churn_bias": 1.0,        # no fraud-churn bias (fraud is random here)
-    },
-    2: {  # South — reference region  (healthy baseline)
-        "name": "South",
-        "churn_weight": 0.4,            # fewer has_churned=True customers
-        "qoe_max_quantile": 1.0,        # excellent QoE: full range of readings
-        "qoe_latency_shift_ms": -12,    # 12 ms better latency (best in network)
-        "qoe_download_shift_mbps": 15,  # 15 Mbps more download (best in network)
-        "satisfaction_shift": 0.5,      # good QoE → satisfied customers
-        "support_shift": -0.8,          # fewer support contacts
-        "fraud_churn_bias": 0.5,        # fraud less likely among at-risk customers
-    },
-    3: {  # West — early warning  (Edge 1 signal, low churn risk today)
-        "name": "West",
-        "churn_weight": 1.2,            # slightly above baseline
-        "qoe_max_quantile": 0.60,       # moderate QoE: bottom 60% of region readings
-        "qoe_latency_shift_ms": -3,     # slight latency improvement
-        "qoe_download_shift_mbps": 4,   # slight download improvement
-        "satisfaction_shift": -0.4,     # mild satisfaction decline from QoE
-        "support_shift": 0.8,           # slightly more support contacts
-        "fraud_churn_bias": 1.5,        # slight fraud-churn bias
-    },
-}
-
 # ── Column rename maps (HuggingFace → snake_case DB column names) ──────────────
 CUST_COL_MAP = {
     "CallMinutes":             "call_minutes",
@@ -279,13 +232,13 @@ def load_customers(
     return customers
 
 
-# ── Step 2 – Build geographic regions from Starlink dataset ───────────────────
+# ── Step 2 – Build QoE-tier regions from Starlink dataset ─────────────────────
 def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generator) -> pd.DataFrame:
     """
-    Cluster Starlink rows into N geographic regions (KMeans on lat/lon), then
-    aggregate mean satellite conditions per region.  The QoE score of each region
-    reflects the actual signal quality in that area; assign_regions() uses those
-    scores to apply the churn-coupling without mixing far-apart coordinates.
+    Split the Starlink dataset into N equal QoE-score buckets (tiers) instead of
+    geographic clusters. This creates regions with clearly distinct satellite
+    conditions so KServe returns a wide spread of predicted QoE scores, making
+    the churn-QoE correlation visible in the demo (poor-QoE region → high churn).
     """
     if local_path:
         log.info("[2/4] Loading Starlink data from local file: %s", local_path)
@@ -300,27 +253,9 @@ def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generat
     pl_min, pl_max = df["packet_loss"].min(), df["packet_loss"].max()
     df["_latency_ms"] = 35 + (df["packet_loss"] - pl_min) / (pl_max - pl_min) * 45
 
-    # Cluster by geographic coordinates so each region covers a coherent area.
-    # QoE scores are then the mean of whatever satellite conditions exist in that area.
-    coords = StandardScaler().fit_transform(df[["latitude", "longitude"]])
-    df["cluster"] = MiniBatchKMeans(
-        n_clusters=n_regions,
-        random_state=int(rng.integers(2**31)),
-    ).fit_predict(coords)
-
-    # KMeans numbers clusters arbitrarily; renumber them so IDs match the fixed
-    # names used by the frontend and agent (0=North, 1=East, 2=South, 3=West).
-    centres = df.groupby("cluster")[["latitude", "longitude"]].mean()
-    if n_regions == 4:
-        north = centres["latitude"].idxmax()
-        south = centres.drop(north)["latitude"].idxmin()
-        east, west = centres.drop([north, south])["longitude"].sort_values(ascending=False).index
-        mapping = {north: 0, east: 1, south: 2, west: 3}
-    else:
-        log.warning("      n_regions=%d: region names North/East/South/West assume 4 regions", n_regions)
-        order = centres["latitude"].sort_values(ascending=False).index
-        mapping = {cid: i for i, cid in enumerate(order)}
-    df["cluster"] = df["cluster"].map(mapping)
+    # Assign each row to a QoE tier (0 = worst, n_regions-1 = best)
+    # pd.qcut creates equal-sized buckets based on qoe_score quantiles.
+    df["cluster"] = pd.qcut(df["qoe_score"], q=n_regions, labels=False)
 
     def _mode(s):
         m = s.mode()
@@ -353,71 +288,67 @@ def build_regions(local_path: str | None, n_regions: int, rng: np.random.Generat
     regions["qoe_upload_mbps"]   = regions["qoe_upload_mbps"]   / 1_000_000
 
     log.info(
-        "      Regions by geographic cluster:\n%s",
+        "      Regions by QoE tier:\n%s",
         regions[["region_id", "season", "qoe_score", "visible_satellites",
                  "serving_satellites", "signal_loss_db",
                  "qoe_download_mbps", "qoe_upload_mbps", "qoe_latency_ms"]]
         .round(1)
         .to_string(index=False),
     )
-    # Return region summaries AND the full clustered df so assign_regions()
+    # Return region summaries AND the full tiered df so assign_regions()
     # can sample individual rows per customer instead of using region means.
     return regions, df
 
 
-# ── Step 3 – Assign customers to regions (per-region profiles) ────────────────
+# ── Step 3 – Assign customers to regions (tunable QoE-churn coupling) ─────────
 def assign_regions(
     customers:   pd.DataFrame,
     regions:     pd.DataFrame,
     starlink_df: pd.DataFrame,
-    profiles:    dict,
+    coupling:    float,
     rng:         np.random.Generator,
 ) -> pd.DataFrame:
     """
-    Place each customer in a geographic region, give them one real Starlink reading
-    from that region, then adjust satisfaction/support features for regional coherence.
+    coupling=0.0  random region assignment (no correlation with churn)
+    coupling=1.0  churned customers → worst-QoE regions; others → best-QoE regions
 
-    profiles: REGION_PROFILES dict — per-region QoE quantile cap, churn concentration
-    weight, and satisfaction/support shift.
-
-    Design:
-    - Historically-churned customers are biased toward high churn_weight regions
-      (East and North), so those regions inherit the worse feature profiles that
-      correlate with churn in the original dataset.
-    - qoe_max_quantile caps the QoE reading drawn for each region: East draws from
-      the bottom 18 % of its cluster's readings (very poor), South from the full range.
-    - Within each region, churned customers draw from the lower half of the allowed
-      QoE range, creating a mild within-region QoE gap between at-risk and stable.
-    - satisfaction_shift and support_shift create feature-level coherence so the
-      churn model's predictions will reflect the intended regional story after scoring.
+    Each customer is assigned one individual starlink row sampled from within
+    their region cluster, so KServe receives diverse per-customer feature values
+    instead of identical region means.
     """
-    n          = len(customers)
-    region_ids = regions["region_id"].to_numpy()
+    n   = len(customers)
+    n_r = len(regions)
 
-    churn = customers["has_churned"].to_numpy(dtype=bool)
+    churn   = customers["has_churned"].astype(float).values   # 0.0 or 1.0
+    noise   = rng.uniform(0.0, 1.0, n)
+    badness = coupling * churn + (1.0 - coupling) * noise     # higher → worse QoE
 
-    # Bias historically-churned customers toward high-churn regions.
-    churn_weights = np.array([profiles.get(int(r), {}).get("churn_weight", 1.0) for r in region_ids])
-    assigned_cluster = np.where(
-        churn,
-        rng.choice(region_ids, size=n, p=churn_weights / churn_weights.sum()),
-        rng.choice(region_ids, size=n),   # stable customers: uniform across regions
-    )
+    # rank[i] = position of customer i when badness is sorted ascending (0=least bad)
+    rank = np.argsort(np.argsort(badness))
 
-    # QoE reading selection: per-region quantile cap; churned draw from lower half.
-    rows_by_qoe = {
-        cid: grp.sort_values("qoe_score").index.to_numpy()
+    # Sort regions ascending: index 0 = worst QoE, index n_r-1 = best QoE
+    r_sorted = regions.sort_values("qoe_score").reset_index(drop=True)
+
+    # Map rank to region: rank=n-1 (most bad) → region 0 (worst QoE)
+    region_pos = np.floor((1.0 - (rank + 0.5) / n) * n_r).astype(int)
+    region_pos = np.clip(region_pos, 0, n_r - 1)
+
+    # Actual cluster ID for each customer (r_sorted preserves original region_id)
+    assigned_cluster = r_sorted["region_id"].values[region_pos]
+
+    # Build a lookup: cluster_id → list of row indices in starlink_df
+    cluster_to_rows = {
+        cid: grp.index.tolist()
         for cid, grp in starlink_df.groupby("cluster")
     }
-    sampled_idx = []
-    for region, is_churn in zip(assigned_cluster, churn):
-        qoe_max = profiles.get(int(region), {}).get("qoe_max_quantile", 1.0)
-        noise   = rng.random()
-        # Churned: draw from [0, 0.5*qoe_max]; stable: [0, qoe_max].
-        raw_q   = noise * (0.5 if is_churn else 1.0)
-        q       = raw_q * qoe_max
-        rows    = rows_by_qoe[region]
-        sampled_idx.append(rows[min(int(q * len(rows)), len(rows) - 1)])
+
+    # Sample one individual starlink row per customer from their assigned cluster.
+    # This gives each customer unique satellite conditions so KServe returns
+    # a spread of QoE predictions rather than identical region-mean scores.
+    sampled_idx = np.array([
+        rng.choice(cluster_to_rows[cid])
+        for cid in assigned_cluster
+    ])
     sampled = starlink_df.loc[sampled_idx].reset_index(drop=True)
 
     out = customers.copy()
@@ -435,61 +366,18 @@ def assign_regions(
     out["qoe_upload_mbps"]    = sampled["upload_throughput_bps"].values  / 1_000_000
     out["qoe_latency_ms"]     = sampled["_latency_ms"].values
 
-    # ── Feature coherence: satisfaction and support per region ─────────────────
-    # Shift SatisfactionScore and SupportInteractionCount to match each region's
-    # service-quality story. The churn model uses these as inputs, so this nudges
-    # predicted_churn rates in the right direction after the pipeline runs.
-    for region_id, profile in profiles.items():
-        mask = out["region_id"] == region_id
-        if not mask.any():
-            continue
-        sat_shift = profile.get("satisfaction_shift", 0.0)
-        sup_shift = profile.get("support_shift", 0.0)
-        if sat_shift:
-            out.loc[mask, "SatisfactionScore"] = (
-                out.loc[mask, "SatisfactionScore"].astype(float) + sat_shift
-            ).clip(1, 5).round().astype(int)
-        if sup_shift:
-            out.loc[mask, "SupportInteractionCount"] = (
-                out.loc[mask, "SupportInteractionCount"].astype(float) + sup_shift
-            ).clip(0, None).round().astype(int)
-
-    # ── QoE feature shifts: improve network quality for reference/better regions ─
-    # Additive shifts to latency and download so the QoE scoring model predicts
-    # higher QoE for North and South after the pipeline runs. East gets no shifts
-    # (keep it bad to preserve the QoE-churn story). Values are clipped to
-    # physically plausible bounds.
-    for region_id, profile in profiles.items():
-        mask = out["region_id"] == region_id
-        if not mask.any():
-            continue
-        lat_shift = profile.get("qoe_latency_shift_ms", 0)
-        dl_shift  = profile.get("qoe_download_shift_mbps", 0)
-        if lat_shift:
-            out.loc[mask, "qoe_latency_ms"] = (
-                out.loc[mask, "qoe_latency_ms"] + lat_shift
-            ).clip(5, None)
-        if dl_shift:
-            out.loc[mask, "qoe_download_mbps"] = (
-                out.loc[mask, "qoe_download_mbps"] + dl_shift
-            ).clip(0, None)
-
-    # ── Logging ────────────────────────────────────────────────────────────────
-    log.info("[3/4] Region assignment (per-region profiles):")
-    for region_id in sorted(profiles):
-        mask  = out["region_id"] == region_id
-        name  = profiles[region_id]["name"]
-        n_reg = mask.sum()
-        log.info(
-            "      %-6s: %4d customers | avg QoE %5.1f | latency %5.1f ms | "
-            "sat %.2f | support %.1f | churn %.1f%%",
-            name, n_reg,
-            out.loc[mask, "qoe_score"].mean(),
-            out.loc[mask, "qoe_latency_ms"].mean(),
-            out.loc[mask, "SatisfactionScore"].mean(),
-            out.loc[mask, "SupportInteractionCount"].mean(),
-            out.loc[mask, "has_churned"].mean() * 100,
-        )
+    mean_qoe_churned    = out.loc[out["has_churned"],  "qoe_score"].mean()
+    mean_qoe_notchurned = out.loc[~out["has_churned"], "qoe_score"].mean()
+    log.info(
+        "[3/4] Region assignment | coupling=%.2f | "
+        "mean QoE churned=%.1f  not-churned=%.1f | "
+        "QoE range %.1f–%.1f | download %.0f–%.0f Mbps | latency %.0f–%.0f ms",
+        coupling,
+        mean_qoe_churned, mean_qoe_notchurned,
+        out["qoe_score"].min(), out["qoe_score"].max(),
+        out["qoe_download_mbps"].min(), out["qoe_download_mbps"].max(),
+        out["qoe_latency_ms"].min(),    out["qoe_latency_ms"].max(),
+    )
     return out
 
 
@@ -498,18 +386,9 @@ def load_transactions(
     local_path:    str | None,
     n_transactions: int,
     customers:     pd.DataFrame,
-    profiles:      dict,
+    strategy:      str,
     rng:           np.random.Generator,
 ) -> pd.DataFrame:
-    """
-    Assign one transaction per customer from the revenue_assurance dataset.
-
-    Per-region fraud_churn_bias concentrates fraud-labelled transactions on
-    high-risk customers (low satisfaction + high support contacts) in regions
-    where the fraud-churn link is part of the demo story (e.g. North, bias=4.0).
-    After the scoring pipeline runs, those customers will also tend to have
-    predicted_fraud=True, creating the fraud-churn overlap the agent surfaces.
-    """
     if local_path:
         log.info("[4/4] Loading RAFM data from local file: %s", local_path)
         df = pd.read_csv(local_path)
@@ -526,85 +405,38 @@ def load_transactions(
         )
         log.info("      Sampled to %d transactions (--n-transactions)", len(df))
 
+    # Synthetic CustomerID assignment — revenue_assurance has no CustomerID column
+    cids    = customers["customer_id"].values
+    n_cust  = len(cids)
+    n_tx    = len(df)
+
+    weights = None
+    if strategy == "weighted":
+        w       = customers["avg_bill_amount"].values.clip(0).astype(float)
+        weights = w / w.sum()
+
+    # Guarantee every customer gets at least one transaction before weighted distribution.
+    guaranteed  = rng.permutation(cids)  # one tx per customer, shuffled
+    n_remaining = n_tx - n_cust
+    if n_remaining > 0:
+        remaining = rng.choice(cids, size=n_remaining, p=weights)
+        all_ids   = np.concatenate([guaranteed, remaining])
+    else:
+        all_ids   = guaranteed[:n_tx]
+
+    df["customer_id"] = rng.permutation(all_ids)  # shuffle so guaranteed aren't all first
+
+    # Normalise Fraud label to lowercase for consistency
     df = df.rename(columns={"Fraud": "fraud"})
-    overall_fraud_rate = float(df["fraud"].mean())
-    log.info("      Revenue assurance fraud rate: %.2f%%", overall_fraud_rate * 100)
 
-    # ── Risk proxy: low satisfaction + high support → higher churn risk ────────
-    # Used to steer fraud transactions toward at-risk customers in biased regions.
-    sat     = customers["SatisfactionScore"].fillna(3).clip(1, 5)
-    support = customers["SupportInteractionCount"].fillna(0)
-    sat_risk = (5.0 - sat) / 4.0                                         # 0=happy, 1=very dissatisfied
-    sup_risk = (support / max(float(support.max()), 1.0)).clip(0, 1)
-    risk_proxy = (sat_risk + sup_risk) / 2.0                             # 0=low risk, 1=high risk
-
-    # ── Per-customer target fraud probability ──────────────────────────────────
-    p_fraud = pd.Series(overall_fraud_rate, index=customers.index, dtype=float)
-    for region_id, profile in profiles.items():
-        bias = profile.get("fraud_churn_bias", 1.0)
-        mask = customers["region_id"] == region_id
-        if not mask.any():
-            continue
-        # p = base_rate × (1 + (bias-1) × risk): high-risk customers in biased regions
-        # get a higher fraud probability; bias<1 (South) gives lower probability.
-        p_fraud[mask] = (
-            overall_fraud_rate * (1.0 + (bias - 1.0) * risk_proxy[mask])
-        ).clip(0.01, 0.95)
-
-    # ── Assign transactions to customers ───────────────────────────────────────
-    # Separate fraud and clean pools, then fill: fraud-wanters get fraud
-    # transactions first (up to pool size), overflow falls back to clean pool.
-    fraud_pool = (
-        df[df["fraud"] == 1]
-        .sample(frac=1, random_state=int(rng.integers(2**31)))
-        .reset_index(drop=True)
-    )
-    clean_pool = (
-        df[df["fraud"] == 0]
-        .sample(frac=1, random_state=int(rng.integers(2**31)))
-        .reset_index(drop=True)
-    )
-
-    wants_fraud = rng.random(len(customers)) < p_fraud.values
-    fraud_cids  = rng.permutation(customers.loc[wants_fraud,  "customer_id"].values)
-    clean_cids  = rng.permutation(customers.loc[~wants_fraud, "customer_id"].values)
-
-    n_fraud_give  = min(len(fraud_cids), len(fraud_pool))
-    n_fraud_spill = len(fraud_cids) - n_fraud_give   # wanters who fall back to clean
-
-    parts: list[pd.DataFrame] = []
-    if n_fraud_give:
-        p = fraud_pool.iloc[:n_fraud_give].copy()
-        p["customer_id"] = fraud_cids[:n_fraud_give]
-        parts.append(p)
-    clean_used = 0
-    if n_fraud_spill:
-        p = clean_pool.iloc[clean_used:clean_used + n_fraud_spill].copy()
-        p["customer_id"] = fraud_cids[n_fraud_give:]
-        parts.append(p)
-        clean_used += n_fraud_spill
-    if len(clean_cids):
-        end = clean_used + len(clean_cids)
-        p = clean_pool.iloc[clean_used:end].copy()
-        p["customer_id"] = clean_cids[:len(p)]
-        parts.append(p)
-
-    result = pd.concat(parts, ignore_index=True)
-
-    # ── Logging ────────────────────────────────────────────────────────────────
-    for region_id in sorted(profiles):
-        reg_cids = set(customers[customers["region_id"] == region_id]["customer_id"])
-        reg_tx   = result[result["customer_id"].isin(reg_cids)]
-        if not reg_tx.empty:
-            log.info(
-                "      %-6s: %4d transactions | fraud rate %.2f%%",
-                profiles[region_id]["name"], len(reg_tx), reg_tx["fraud"].mean() * 100,
-            )
     log.info(
-        "      Total: %d transactions | %d distinct customers | overall fraud rate %.2f%%",
-        len(result), result["customer_id"].nunique(), result["fraud"].mean() * 100,
+        "      Assignment: strategy=%s | distinct customers hit: %d / %d | fraud rate: %.2f%%",
+        strategy,
+        df["customer_id"].nunique(),
+        len(customers),
+        df["fraud"].mean() * 100,
     )
-    return result
+    return df
 
 
 # ── Print summary statistics ──────────────────────────────────────────────────
@@ -714,12 +546,15 @@ def parse_args() -> argparse.Namespace:
                    help="Point-in-time snapshot date (YYYY-MM-DD). "
                         "Each customer gets the billing cycle nearest to this date. "
                         "Default 2021-06-01 (midpoint of 2020-2022 range) gives ~25%% churn rate.")
-    p.add_argument("--n-regions",      type=int,   default=4,
-                   help="Number of geographic Starlink clusters. Must be 4 to match REGION_PROFILES "
-                        "(North/East/South/West).")
-    p.add_argument("--max-churn-rate", type=float, default=0.10,
-                   help="Cap has_churned=True to this fraction before region assignment "
-                        "(default 0.10). Ensures active retention targets exist in every region.")
+    p.add_argument("--n-regions",      type=int,   default=10,
+                   help="Number of geographic Starlink clusters")
+    p.add_argument("--coupling",       type=float, default=0.5,
+                   help="QoE-churn coupling: 0.0=random, 1.0=fully correlated")
+    p.add_argument("--max-churn-rate", type=float, default=0.15,
+                   help="Cap has_churned=True to this fraction after region assignment "
+                        "(default 0.15). Ensures active retention targets exist in every region.")
+    p.add_argument("--tx-strategy",    choices=["weighted", "uniform"], default="weighted",
+                   help="Transaction-to-customer assignment strategy")
     p.add_argument("--seed",           type=int,   default=42,
                    help="Random seed for reproducibility")
     p.add_argument("--db-url",         type=str,   default=None,
@@ -750,10 +585,11 @@ def main() -> None:
 
     customers              = load_customers(args.local_churn, args.n_customers, args.snapshot_date, rng)
     regions, starlink_df   = build_regions(args.local_starlink, args.n_regions, rng)
+    customers              = assign_regions(customers, regions, starlink_df, args.coupling, rng)
 
-    # Cap has_churned=True to max_churn_rate BEFORE region assignment, so the
-    # QoE-churn link is built from each customer's final status. The source
-    # dataset has ~46% churn, which would leave few active retention targets.
+    # Cap has_churned=True to max_churn_rate so every region has active retention targets.
+    # The source dataset has ~46% churn; uncapped, high-coupling regions fill with
+    # already-churned customers leaving no active targets for the agent to act on.
     max_churned = max(1, int(len(customers) * args.max_churn_rate))
     churned_idx = customers.index[customers["has_churned"]].tolist()
     if len(churned_idx) > max_churned:
@@ -766,10 +602,8 @@ def main() -> None:
             max_churned / len(customers) * 100,
         )
 
-    customers = assign_regions(customers, regions, starlink_df, REGION_PROFILES, rng)
-
     transactions = load_transactions(args.local_rafm, args.n_transactions,
-                                     customers, REGION_PROFILES, rng)
+                                     customers, args.tx_strategy, rng)
 
     elapsed = time.monotonic() - t_start
     log.info(

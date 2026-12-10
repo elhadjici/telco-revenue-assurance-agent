@@ -36,7 +36,7 @@ service:
 # OpenShift Route for external access. Defaults to name "llamastack" for backwards
 # compatibility with charts and jobs that still reference the Llama Stack service name.
 route:
-  enabled: false
+  enabled: true
   name: ogx-ai
   host: ""
   annotations: {}

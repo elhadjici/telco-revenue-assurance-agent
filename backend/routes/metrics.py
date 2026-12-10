@@ -14,18 +14,14 @@ from ..models import (
 
 router = APIRouter(prefix="/api/metrics")
 
-# Churn risk only applies to active customers: one who has already left cannot be "at risk",
-# so churn_count / churn_rate (predicted churn) and revenue_at_risk all exclude has_churned.
 _CUSTOMER_SQL = text("""
     SELECT
         COUNT(*)                                                                        AS total,
+        (SUM(CASE WHEN predicted_churn AND NOT has_churned THEN 1.0 ELSE 0.0 END)
+         / NULLIF(SUM(CASE WHEN NOT has_churned THEN 1.0 ELSE 0.0 END), 0))            AS churn_rate,
         AVG(avg_bill_amount)                                                            AS avg_bill_amount,
         SUM(CASE WHEN NOT has_churned THEN 1 ELSE 0 END)                               AS active_count,
-        SUM(CASE WHEN NOT has_churned AND predicted_churn THEN 1 ELSE 0 END)           AS churn_count,
-        AVG(CASE WHEN predicted_churn THEN 1.0 ELSE 0.0 END)
-            FILTER (WHERE NOT has_churned)                                              AS churn_rate,
-        SUM(CASE WHEN NOT has_churned AND COALESCE(predicted_churn, false)
-                 THEN avg_bill_amount ELSE 0.0 END)                                    AS revenue_at_risk
+        SUM(CASE WHEN predicted_churn AND NOT has_churned THEN avg_bill_amount ELSE 0.0 END) AS revenue_at_risk
     FROM customers
     WHERE predicted_churn IS NOT NULL
 """)
@@ -46,10 +42,11 @@ _REGION_SQL = text("""
     SELECT
         c.region_id,
         COUNT(*)                                                                        AS customer_count,
-        SUM(CASE WHEN NOT c.has_churned THEN 1 ELSE 0 END)                             AS active_count,
-        SUM(CASE WHEN NOT c.has_churned AND c.predicted_churn THEN 1 ELSE 0 END)       AS churn_count,
-        ROUND((AVG(CASE WHEN c.predicted_churn THEN 1.0 ELSE 0.0 END)
-               FILTER (WHERE NOT c.has_churned))::numeric, 4)                           AS churn_rate,
+        SUM(CASE WHEN c.predicted_churn AND NOT c.has_churned THEN 1 ELSE 0 END)       AS churn_count,
+        ROUND(
+            (SUM(CASE WHEN c.predicted_churn AND NOT c.has_churned THEN 1.0 ELSE 0.0 END)
+             / NULLIF(SUM(CASE WHEN NOT c.has_churned THEN 1.0 ELSE 0.0 END), 0))::numeric, 4
+        )                                                                               AS churn_rate,
         ROUND(AVG(c.predicted_qoe_score)::numeric, 1)                                  AS avg_qoe_score,
         MODE() WITHIN GROUP (ORDER BY c.season)                                         AS season,
         COALESCE(SUM(CASE WHEN t.predicted_fraud THEN 1 ELSE 0 END), 0)                AS fraud_count,
@@ -71,16 +68,16 @@ _REGION_SQL = text("""
     ORDER BY c.region_id
 """)
 
-# QoE distribution for active customers only (has_churned=false), using the same thresholds as
-# the agent (Poor < 70, Fair 70–80, Good >= 80) so the dashboard and AI assistant are consistent.
+# QoE distribution using the same fixed thresholds as the predictor service
+# (QOE_POOR_THRESHOLD=65, QOE_GOOD_THRESHOLD=80) for consistency.
 _QOE_SQL = text("""
     SELECT
         AVG(predicted_qoe_score)                                                            AS avg_qoe_score,
-        SUM(CASE WHEN predicted_qoe_score < 70 THEN 1 ELSE 0 END)                          AS poor,
-        SUM(CASE WHEN predicted_qoe_score >= 70 AND predicted_qoe_score < 80 THEN 1 ELSE 0 END) AS fair,
+        SUM(CASE WHEN predicted_qoe_score < 65 THEN 1 ELSE 0 END)                          AS poor,
+        SUM(CASE WHEN predicted_qoe_score >= 65 AND predicted_qoe_score < 80 THEN 1 ELSE 0 END) AS fair,
         SUM(CASE WHEN predicted_qoe_score >= 80 THEN 1 ELSE 0 END)                         AS good
     FROM customers
-    WHERE predicted_qoe_score IS NOT NULL AND NOT has_churned
+    WHERE predicted_qoe_score IS NOT NULL
 """)
 
 
@@ -96,7 +93,6 @@ async def dashboard():
         customers=CustomerMetrics(
             total=c["total"],
             churn_rate=round(c["churn_rate"] or 0.0, 4),
-            churn_count=int(c["churn_count"] or 0),
             avg_bill_amount=round(c["avg_bill_amount"] or 0.0, 2),
             active_count=c["active_count"],
             revenue_at_risk=round(c["revenue_at_risk"] or 0.0, 2),
@@ -111,7 +107,6 @@ async def dashboard():
             RegionMetrics(
                 region_id=row["region_id"],
                 customer_count=row["customer_count"],
-                active_count=int(row["active_count"] or 0),
                 churn_count=int(row["churn_count"] or 0),
                 churn_rate=round(row["churn_rate"] or 0.0, 4),
                 avg_qoe_score=round(row["avg_qoe_score"] or 0.0, 1),

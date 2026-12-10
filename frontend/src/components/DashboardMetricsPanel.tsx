@@ -31,7 +31,7 @@ export function DashboardMetricsPanel({ metrics }: { metrics: DashboardMetrics |
         <span className="metric-label">Churn rate</span>
         <strong>{(metrics.churnRate * 100).toFixed(1)}%</strong>
         <p>
-          {metrics.churnCount.toLocaleString()} of {metrics.activeCount.toLocaleString()} active customers at risk
+          {metrics.churnCount.toLocaleString()} of {metrics.totalCount.toLocaleString()} customers
         </p>
       </article>
       <article className="metric-card">

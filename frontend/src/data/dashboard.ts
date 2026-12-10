@@ -11,8 +11,6 @@ export interface DashboardMetrics {
   fraudRate: number;
   fraudCount: number;
   totalCount: number;
-  /** Customers who have not left; the base of churnRate and churnCount. */
-  activeCount: number;
   qoeAverageScore: number;
   qoeDistribution: QoeDistributionItem[];
 }

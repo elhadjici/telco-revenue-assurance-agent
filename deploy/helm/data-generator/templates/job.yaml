@@ -37,8 +37,12 @@ spec:
             - {{ .Values.generator.nTransactions | quote }}
             - "--n-regions"
             - {{ .Values.generator.nRegions | quote }}
+            - "--coupling"
+            - {{ .Values.generator.coupling | quote }}
             - "--max-churn-rate"
             - {{ .Values.generator.maxChurnRate | quote }}
+            - "--tx-strategy"
+            - {{ .Values.generator.txStrategy | quote }}
             - "--seed"
             - {{ .Values.generator.seed | quote }}
             - "--snapshot-date"
