@@ -2,6 +2,15 @@
 
 Detect churn risk, billing fraud, and network QoE issues using a conversational AI agent backed by three ML models on OpenShift® AI.
 
+## What you get
+
+Four telco regions — East, North, South, West — each with a distinct risk story:
+East has elevated churn driven by poor network quality; North has an elevated fraud
+rate that is separate from its churn risk; South is the low-risk baseline; West is an
+early-warning case. Three ML models run on KServe (churn, fraud, QoE); the AI
+assistant reasons over their stored predictions and surfaces recommendations without
+hallucinating data.
+
 ## Requirements
 
 ### Hardware
@@ -31,7 +40,6 @@ Detect churn risk, billing fraud, and network QoE issues using a conversational 
 |---|---|
 | Helm charts (`pgvector`, `ogx-ai`, tools, frontend) | Namespace admin |
 | KServe manifests (`deploy/serving/`) | Namespace admin + OpenShift AI project member |
-| OAuth proxy (frontend) | Cluster must have OpenShift's built-in OAuth server and service serving certificates enabled |
 
 ### Prerequisites
 
@@ -76,7 +84,7 @@ make deploy-all \
   LLM_API_TOKEN=<token>
 ```
 
-> `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication. In CI environments prefer `LLM_API_TOKEN_SECRET=<secret-name>` to keep the token out of command-line logs.
+> `LLM_API_TOKEN` is optional — omit it if the endpoint requires no authentication.
 
 **Model name (`LLM_MODEL_NAME`)** — must match, character for character, a model id returned by the endpoint:
 
@@ -114,16 +122,7 @@ sed -n '/^models:/,/^[^ ]/p' deploy/helm/llm-service/values.yaml | grep -E '^  [
 
 An unknown key stops the deploy before anything is installed and prints the list of valid keys. A Hugging Face name (e.g. `meta-llama/Llama-3.2-3B-Instruct`) is also accepted for most entries, but not all — for example `meta-llama/Llama-3.3-70B-Instruct` selects `llama-3-3-70b-instruct`, never `llama-3-3-70b-instruct-quantization-fp8` — so prefer the key.
 
-To serve a model that has no entry, pass the key of a similar entry (to reuse its settings) plus the model's Hugging Face id:
-
-```bash
-make deploy-all \
-  NAMESPACE=telco-local-llm \
-  STORAGE_CLASS=gp3-csi \
-  LLM_MODEL_NAME=llama-3-1-8b-instruct \
-  LLM_MODEL_ID=RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8 \
-  HF_TOKEN=<token>
-```
+To serve a model that has no entry, pass the key of a similar entry (to reuse its settings) plus the model's Hugging Face id: `LLM_MODEL_NAME=llama-3-1-8b-instruct LLM_MODEL_ID=RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8`.
 
 ### What deploy-all does
 
@@ -131,14 +130,18 @@ The command runs the following phases in order:
 
 | Phase | What happens |
 |-------|-------------|
-| `deploy-infra` | Creates namespace → deploys object storage (S4) + PostgreSQL → uploads datasets → deploys and verifies the KFP pipeline server (DSPA) |
+| `deploy-infra` | Creates namespace → deploys object storage (S4) + pre-seeded PostgreSQL → deploys and verifies the KFP pipeline server (DSPA) |
 | `run-pipelines` | Submits three KFP training pipelines (churn, fraud, QoE) and waits for all to succeed |
 | `maybe-deploy-llm` | Local LLM only: deploys vLLM via `llm-service` Helm chart and waits for `InferenceService` Ready |
-| `deploy-app` | Deploys model serving (KServe), scoring job, data-fetch, predictor, OGX-AI agent, and backend (all internal — no routes exposed); then deploys the frontend with an OAuth proxy that requires OpenShift login and acts as the single public entry point |
+| `deploy-app` | Deploys model serving (KServe), scoring job, data-fetch, predictor, OGX-AI agent, backend, and frontend |
 
-### Portal authentication
+### Open the dashboard
 
-The frontend is protected by an OpenShift OAuth proxy (`ose-oauth-proxy-rhel9:v4.22`). Any user who can log in to the cluster is granted access. The proxy requires OpenShift's built-in OAuth server and service serving certificates.
+```bash
+oc get route frontend -n telco-revenue-assurance-agent -o jsonpath='https://{.spec.host}{"\n"}'
+```
+
+The dashboard and AI assistant require **OpenShift sign-in**: any user who can log in to the cluster can use them. The frontend is the only public entry point; the backend and OGX-AI have no Routes. To turn sign-in off (for example on clusters without OpenShift's built-in OAuth server), deploy the frontend with `--set oauthProxy.enabled=false`.
 
 ### Optional parameters
 
@@ -153,13 +156,24 @@ The frontend is protected by an OpenShift OAuth proxy (`ose-oauth-proxy-rhel9:v4
 
 ### Data Generator
 
-The `data-generator/` directory contains a standalone Kubernetes Job that generates synthetic telco customer and transaction records and writes them directly into PostgreSQL. It is **not needed for a standard deployment** — the pre-seeded pgvector image already includes a representative dataset — but it is useful if you want to:
+The `data-generator/` directory contains a standalone Kubernetes Job that regenerates
+synthetic telco customer and transaction records into PostgreSQL. It is **not needed for
+a standard deployment** — the pre-seeded pgvector image already includes 5,000 customers
+across four regions with calibrated churn, fraud, and QoE distributions.
 
-- Regenerate the dataset with a different size or distribution.
-- Experiment with custom data schemas or fraud/churn ratios.
-- Understand how the synthetic data is produced (Faker-based Python scripts with configurable customer profiles, billing records, and network QoE events).
+The current pre-seeded dataset was generated with:
 
-**How it works:** the Job connects to the PostgreSQL instance, drops and recreates the schema, then inserts a configurable number of customers (`NUM_CUSTOMERS`, default 10,000) along with associated CDRs, invoices, and QoE measurements. Each customer is assigned a randomised risk profile that drives the churn, fraud, and QoE scores the ML pipelines are trained against.
+```bash
+python -m data_generator.generate \
+  --n-customers 5000 \
+  --n-transactions 5000 \
+  --seed 42 \
+  --snapshot-date 2021-06-01 \
+  --db-url postgresql://user:pass@host:5432/dbname
+```
+
+Use it only to customise the dataset size, seed, or distribution. Key parameters:
+`--n-customers`, `--n-transactions`, `--seed`, `--snapshot-date`, `--max-churn-rate`.
 
 ## Undeploy
 

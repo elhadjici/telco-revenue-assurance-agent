@@ -48,7 +48,7 @@ export function RegionalRiskTable({ regions }: { regions: RegionalRisk[] }) {
           <thead>
             <tr>
               <th scope="col">Region</th>
-              <th scope="col">Customers</th>
+              <th scope="col">Active customers</th>
               <th scope="col" aria-sort={sortKey === "churn" ? "descending" : "none"}>
                 Churn rate {sortKey === "churn" && "▼"}
               </th>
